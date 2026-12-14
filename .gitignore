@@ -1,0 +1,110 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# PyInstaller
+*.manifest
+*.spec
+
+# Installer logs
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Unit test / coverage reports
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+.pytest_cache/
+cover/
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+# Environments & Secret Files
+.env
+.env.*
+!.env.example
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+*-key.json
+*service-account*.json
+
+# Terraform / Infrastructure State
+.terraform/
+*.tfvars
+*.tfvars.json
+*.tfstate
+*.tfstate.*
+crash.log
+override.tf
+override.tf.json
+
+# IDEs and Editors
+.idea/
+.vscode/
+*.swp
+*.swo
+.spyderproject
+.spyproject
+
+# MacOS
+.DS_Store
+
+# Logs, Data and Outputs for EEG Agent
+data/
+logs/
+outputs/
+docker/volumes/
+
+# RAG docs as those might be proprietary and large
+rag_docs/
+
+# Chroma DB (vector store)
+chroma_data/
+
+# Agent run outputs (data artifacts, not source code)
+output/
+
+# Next.js frontend build & dependency directories
+ui/node_modules/
+ui/.next/
+ui/out/
+
+# Un-ignore the Next.js frontend lib/ directory (overrides generic Python lib/ rule)
+!ui/src/lib/
