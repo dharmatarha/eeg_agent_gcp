@@ -76,6 +76,7 @@ from src.web.db import (
     update_run_summary,
     resolve_run_id,
     search_runs,
+    is_integrity_error,
     delete_run as delete_run_db,
     prune_intermediate_checkpoints,
     list_runs as list_runs_db,
@@ -830,7 +831,7 @@ async def get_auth_config(
 
 @app.get("/api/runs")
 async def list_runs(
-    q: Optional[str] = Query(None, description="Search query across run name, id, directive, summary, and data path"),
+    q: Optional[str] = Query(None, description="Search query across run name, id, directive, summary, data path, and creator"),
     status: Optional[str] = Query(None, description="Optional run status filter"),
     approved_only: bool = Query(False, description="Only return critic-approved runs"),
     created_by: Optional[str] = Query(None, description="Filter runs by creator email (IAP identity)"),
@@ -1031,7 +1032,7 @@ async def run_execution_loop(run_id: str):
             is_first_planning = False
 
             # Read the state after planner completes
-            state_after_plan = graph_app.get_state(config)
+            state_after_plan = await asyncio.to_thread(graph_app.get_state, config)
             plan_text = state_after_plan.values.get("analysis_plan", "")
 
             await broadcast_event({"type": "plan_ready", "plan": plan_text})
@@ -1094,7 +1095,8 @@ async def run_execution_loop(run_id: str):
             feedback = (hitl_decision.get("feedback") or "").strip()
             if feedback:
                 logger.info("User requested changes on plan. Routing back to planner node.")
-                graph_app.update_state(
+                await asyncio.to_thread(
+                    graph_app.update_state,
                     {"configurable": {"thread_id": run_id}},
                     {
                         "plan_approved": False,
@@ -1114,7 +1116,8 @@ async def run_execution_loop(run_id: str):
                 continue
             else:
                 logger.info("Plan approved by user. Proceeding to code execution.")
-                graph_app.update_state(
+                await asyncio.to_thread(
+                    graph_app.update_state,
                     {"configurable": {"thread_id": run_id}},
                     {
                         "plan_approved": True,
@@ -1398,7 +1401,7 @@ async def create_run(
         # Security: resolve and ensure data_path stays strictly inside DATA_DIR
         data_path = _resolve_safe_data_path(req.data_path)
 
-        if not os.path.exists(data_path):
+        if not await asyncio.to_thread(os.path.exists, data_path):
             raise HTTPException(
                 status_code=400,
                 detail=f"Path does not exist: {req.data_path}",
@@ -1408,7 +1411,7 @@ async def create_run(
         container_data_path = to_container_data_path(data_path, data_dir=_get_data_dir())
 
         # Fast check BIDS status instantly
-        is_bids = _detect_is_bids(data_path)
+        is_bids = await asyncio.to_thread(_detect_is_bids, data_path)
 
         # Validate optional run name uniqueness
         clean_name = req.name.strip() if isinstance(req.name, str) and req.name.strip() else None
@@ -1454,7 +1457,29 @@ async def create_run(
             "executed_code_blocks": [],
         }
 
-        # Register the active run under INGEST phase
+        # Persist database index row before locking active_run or starting background work
+        try:
+            await asyncio.to_thread(
+                insert_run,
+                db_path=db_target,
+                run_id=thread_id,
+                timestamp=datetime.now().isoformat(),
+                directive=req.directive,
+                status=RunPhase.INGEST.value,
+                is_approved=None,
+                data_path=container_data_path,
+                name=clean_name,
+                created_by=created_by,
+            )
+        except Exception as exc:
+            if is_integrity_error(exc):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Run name '{clean_name}' is already in use.",
+                ) from exc
+            raise
+
+        # Register the active run under INGEST phase and spawn background task
         active_run = {
             "run_id": thread_id,
             "name": clean_name,
@@ -1480,24 +1505,12 @@ async def create_run(
             "cancelled": False,
             "error": None,
         }
-
-        # Insert into database index
-        await asyncio.to_thread(
-            insert_run,
-            db_path=db_target,
-            run_id=thread_id,
-            timestamp=datetime.now().isoformat(),
-            directive=req.directive,
-            status=RunPhase.INGEST.value,
-            is_approved=None,
-            data_path=container_data_path,
-            name=clean_name,
-            created_by=created_by,
-        )
-
-        # Spawn background task
-        task = asyncio.create_task(run_execution_loop(thread_id))
-        active_run["task"] = task
+        try:
+            task = asyncio.create_task(run_execution_loop(thread_id))
+            active_run["task"] = task
+        except Exception:
+            active_run = None
+            raise
 
         logger.info("Created and started run %s in ingest phase for data path: %s", thread_id, req.data_path)
 
@@ -1516,6 +1529,7 @@ async def rename_run(run_id: str, req: UpdateRunRequest):
     """Assign or update a human-readable name for a run."""
     db_target = _get_db_target()
     resolved_id = await asyncio.to_thread(resolve_run_id, db_target, run_id) or run_id
+    _validate_run_id_or_400(resolved_id)
     run_record = await asyncio.to_thread(get_run_by_id, db_target, resolved_id)
     if not run_record and not (active_run and active_run["run_id"] == resolved_id):
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
@@ -2005,8 +2019,8 @@ async def delete_run(
     if not run_record and not artifact_files and not local_dir_exists:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
 
-    await asyncio.to_thread(delete_run_db, db_target, resolved_id)
     await asyncio.to_thread(store.delete_run_artifacts, resolved_id)
+    await asyncio.to_thread(delete_run_db, db_target, resolved_id)
 
     return JSONResponse(content={"status": "deleted", "run_id": resolved_id})
 

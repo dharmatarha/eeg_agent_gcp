@@ -22,6 +22,7 @@ export function RunHistory({ refreshKey = 0 }: RunHistoryProps) {
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
   const [requiresAdminKey, setRequiresAdminKey] = useState(false);
+  const [canDelete, setCanDelete] = useState(true);
   const [confirmDeleteRun, setConfirmDeleteRun] = useState<RunSummary | null>(null);
   const [adminKey, setAdminKey] = useState("");
   const [deleting, setDeleting] = useState(false);
@@ -36,7 +37,10 @@ export function RunHistory({ refreshKey = 0 }: RunHistoryProps) {
 
   useEffect(() => {
     getAuthConfig()
-      .then((cfg) => setRequiresAdminKey(cfg.delete_requires_admin_key))
+      .then((cfg) => {
+        setRequiresAdminKey(cfg.delete_requires_admin_key);
+        setCanDelete(cfg.is_admin !== false || cfg.delete_requires_admin_key);
+      })
       .catch(() => {});
   }, []);
 
@@ -213,6 +217,11 @@ export function RunHistory({ refreshKey = 0 }: RunHistoryProps) {
                   <p className="text-xs text-slate-400 truncate mt-1 pl-1">
                     {run.directive?.slice(0, 50)}
                   </p>
+                  {run.created_by && (
+                    <p className="text-[10px] text-slate-500/80 truncate mt-0.5 pl-1">
+                      {run.created_by}
+                    </p>
+                  )}
                 </Link>
               ))}
             </div>
@@ -275,20 +284,22 @@ export function RunHistory({ refreshKey = 0 }: RunHistoryProps) {
                       </p>
                     )}
                   </Link>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setDeleteError(null);
-                      setConfirmDeleteRun(run);
-                    }}
-                    title="Delete run"
-                    aria-label={`Delete run ${run.name || run.run_id}`}
-                    className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 mt-1.5 mr-1.5 rounded text-slate-500 hover:text-red-400 hover:bg-red-500/10 transition-all cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  {canDelete && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setDeleteError(null);
+                        setConfirmDeleteRun(run);
+                      }}
+                      title="Delete run"
+                      aria-label={`Delete run ${run.name || run.run_id}`}
+                      className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 mt-1.5 mr-1.5 rounded text-slate-500 hover:text-red-400 hover:bg-red-500/10 transition-all cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
               ))
             )}

@@ -1796,3 +1796,51 @@ class TestMilestone2GcsIntegration:
         finally:
             clear_uploaded_plot_cache("run_stream_gcs")
 
+    def test_create_run_leaves_active_run_none_on_db_error(self, client, data_dir):
+        import sqlite3
+        from src.web import server as srv
+
+        sample_file = data_dir / "sample_err.fif"
+        sample_file.write_bytes(b"FIF")
+
+        assert srv.active_run is None
+        with patch("src.web.server.insert_run", side_effect=sqlite3.IntegrityError("UNIQUE constraint failed: runs_index.name")):
+            resp = client.post(
+                "/api/runs",
+                json={"data_path": "sample_err.fif", "directive": "Run test", "name": "dup"},
+            )
+        assert resp.status_code == 409
+        assert srv.active_run is None
+
+        with pytest.raises(RuntimeError, match="cloud sql down"):
+            with patch("src.web.server.insert_run", side_effect=RuntimeError("cloud sql down")):
+                client.post(
+                    "/api/runs",
+                    json={"data_path": "sample_err.fif", "directive": "Run test"},
+                )
+        assert srv.active_run is None
+
+    def test_delete_run_preserves_db_record_when_artifact_delete_fails(self, client):
+        from src.web import server as srv
+        from src.web.db import get_run_by_id, insert_run
+
+        db_target = srv._get_db_target()
+        run_id = "run_20261214_del_order"
+        insert_run(db_target, run_id, "2026-12-14T16:10:00", "Check order", "completed", True, "/mnt/data/a.fif")
+
+        failing_store = MagicMock()
+        failing_store.list_files.return_value = ["final_report.md"]
+        failing_store.delete_run_artifacts.side_effect = RuntimeError("GCS delete timeout")
+
+        with patch("src.web.server._get_artifact_store", return_value=failing_store):
+            with pytest.raises(RuntimeError, match="GCS delete timeout"):
+                client.delete(f"/api/runs/{run_id}")
+
+        failing_store.delete_run_artifacts.assert_called_once_with(run_id)
+        assert get_run_by_id(db_target, run_id) is not None
+
+    def test_rename_run_rejects_unsafe_resolved_id(self, client):
+        with patch("src.web.server.resolve_run_id", return_value="bad/id"):
+            resp = client.patch("/api/runs/bad-alias", json={"name": "valid"})
+        assert resp.status_code == 400
+

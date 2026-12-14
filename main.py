@@ -18,8 +18,31 @@ from src.web.db import (
     prune_intermediate_checkpoints,
     resolve_run_id,
 )
+from src.web.storage import (
+    LocalArtifactStore,
+    RunArtifactStore,
+    _validate_run_id,
+    clear_uploaded_plot_cache,
+    get_artifact_store,
+)
 
 logger = logging.getLogger("eeg_agent.main")
+
+
+def _load_cli_reference_memory(
+    db_path: str,
+    ref_input: str,
+    artifact_store: RunArtifactStore,
+) -> tuple[str, dict]:
+    """Resolve `ref_input` (run ID or name) and load `run_memory.json` via `artifact_store`."""
+    ref_run_id = resolve_run_id(db_path, ref_input) or ref_input
+    ref_run_id = _validate_run_id(ref_run_id)
+    if not artifact_store.exists(ref_run_id, "run_memory.json"):
+        raise FileNotFoundError(
+            f"Reference run memory file not found for run '{ref_run_id}'."
+        )
+    raw_text = artifact_store.read_text(ref_run_id, "run_memory.json")
+    return ref_run_id, json.loads(raw_text)
 
 def run_cli_hitl_loop(app, initial_state: dict, config: dict, input_fn=input) -> bool:
     """
@@ -123,34 +146,29 @@ def main():
         print(f"Error: Run name '{run_name}' is already in use.")
         sys.exit(1)
 
+    output_base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "output"))
+    artifact_store = get_artifact_store(output_base_dir)
+
     ref_input = input("\nEnter a previous Run ID or Run Name to reference (optional, press ENTER to skip): ").strip()
     reference_run_memory = None
     if ref_input:
-        ref_run_id = resolve_run_id(db_path, ref_input) or ref_input
-        output_root = os.path.realpath(os.path.abspath(os.path.join(os.path.dirname(__file__), "output")))
-        ref_dir = os.path.realpath(os.path.abspath(os.path.join(output_root, ref_run_id)))
         try:
-            ref_contained = os.path.commonpath([output_root, ref_dir]) == output_root and ref_dir != output_root
-        except ValueError:
-            ref_contained = False
-        if not ref_contained:
-            logger.error("Access denied: reference run '%s' escapes output directory.", ref_input)
+            ref_run_id, reference_run_memory = _load_cli_reference_memory(
+                db_path, ref_input, artifact_store
+            )
+            logger.info("Loaded reference memory for run %s", ref_run_id)
+            print(f"Successfully loaded memory from reference run: {ref_run_id}")
+        except ValueError as e:
+            logger.error("Access denied loading reference run '%s': %s", ref_input, e)
             print(f"Error: Invalid reference run '{ref_input}'.")
             sys.exit(1)
-        ref_memory_path = os.path.join(ref_dir, "run_memory.json")
-        if os.path.exists(ref_memory_path):
-            try:
-                with open(ref_memory_path, "r", encoding="utf-8") as f_ref:
-                    reference_run_memory = json.load(f_ref)
-                logger.info("Loaded reference memory from %s", ref_memory_path)
-                print(f"Successfully loaded memory from reference run: {ref_run_id}")
-            except Exception as e:
-                logger.error("Failed to load reference run memory: %s", e)
-                print(f"Error loading reference run memory: {e}")
-                sys.exit(1)
-        else:
-            logger.error("Reference run memory file not found at %s", ref_memory_path)
-            print(f"Reference run memory file not found at {ref_memory_path}")
+        except FileNotFoundError as e:
+            logger.error("%s", e)
+            print(str(e))
+            sys.exit(1)
+        except Exception as e:
+            logger.error("Failed to load reference run memory: %s", e)
+            print(f"Error loading reference run memory: {e}")
             sys.exit(1)
     
     is_bids = False
@@ -222,7 +240,8 @@ def main():
             )
             return
 
-        os.makedirs(os.path.abspath(os.path.join(os.path.dirname(__file__), "output", thread_id)), exist_ok=True)
+        if isinstance(artifact_store, LocalArtifactStore):
+            os.makedirs(os.path.join(output_base_dir, thread_id), exist_ok=True)
         from src import config as app_config
         if not app_config.is_testing:
             try:
@@ -269,7 +288,15 @@ def main():
         print("\n=== Workflow Completed ===")
 
         from src.web.finalize import finalize_run
-        result = finalize_run(app, config, thread_id, directive, run_name=run_name)
+        result = finalize_run(
+            app,
+            config,
+            thread_id,
+            directive,
+            output_base_dir=output_base_dir,
+            run_name=run_name,
+            artifact_store=artifact_store,
+        )
 
         final_state_values = app.get_state(config).values
         insert_run(
@@ -293,6 +320,7 @@ def main():
         print(f"  Plots: {len(result['plot_files'])} saved")
         print(f"  Run memory: {result['memory_path']}")
     finally:
+        clear_uploaded_plot_cache(thread_id)
         if entered_phase_3:
             from src import config as app_config
             if not app_config.is_testing:

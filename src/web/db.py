@@ -35,7 +35,7 @@ def _ph(is_pg: bool) -> str:
     return "%s" if is_pg else "?"
 
 
-def _is_integrity_error(exc: Exception) -> bool:
+def is_integrity_error(exc: Exception) -> bool:
     """Return True for SQLite IntegrityError or Postgres UniqueViolation / IntegrityError."""
     if isinstance(exc, sqlite3.IntegrityError):
         return True
@@ -47,6 +47,9 @@ def _is_integrity_error(exc: Exception) -> bool:
     except ImportError:
         pass
     return type(exc).__name__ in {"UniqueViolation", "IntegrityError"}
+
+
+_is_integrity_error = is_integrity_error
 
 
 def _is_db_error(exc: Exception) -> bool:
@@ -408,10 +411,11 @@ def search_runs(
                 f"lower(COALESCE(name, '')) LIKE {ph} OR "
                 f"lower(directive) LIKE {ph} OR "
                 f"lower(COALESCE(summary, '')) LIKE {ph} OR "
-                f"lower(data_path) LIKE {ph}"
+                f"lower(data_path) LIKE {ph} OR "
+                f"lower(COALESCE(created_by, '')) LIKE {ph}"
                 ")"
             )
-            params.extend([like_val] * 5)
+            params.extend([like_val] * 6)
 
     if status and status.strip():
         clauses.append(f"status = {ph}")

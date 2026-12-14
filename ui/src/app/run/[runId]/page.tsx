@@ -83,6 +83,7 @@ function SessionContent() {
   const [nameError, setNameError] = useState<string | null>(null);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [requiresAdminKey, setRequiresAdminKey] = useState(false);
+  const [canDelete, setCanDelete] = useState(true);
   const [adminKey, setAdminKey] = useState("");
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
@@ -101,7 +102,10 @@ function SessionContent() {
 
   useEffect(() => {
     getAuthConfig()
-      .then((cfg) => setRequiresAdminKey(cfg.delete_requires_admin_key))
+      .then((cfg) => {
+        setRequiresAdminKey(cfg.delete_requires_admin_key);
+        setCanDelete(cfg.is_admin !== false || cfg.delete_requires_admin_key);
+      })
       .catch(() => {});
   }, []);
 
@@ -262,11 +266,17 @@ function SessionContent() {
           ) : (
             <button
               type="button"
+              disabled={!canDelete}
               onClick={() => {
                 setDeleteError(null);
                 setShowDeleteConfirm(true);
               }}
-              className="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-red-600/10 text-red-400 hover:bg-red-600/20 border border-red-500/20 transition-all font-medium cursor-pointer"
+              title={
+                canDelete
+                  ? "Delete run"
+                  : "Admin privileges required to delete runs"
+              }
+              className="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-red-600/10 text-red-400 hover:bg-red-600/20 border border-red-500/20 transition-all font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <Trash2 className="w-3.5 h-3.5" />
               Delete

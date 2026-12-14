@@ -1,8 +1,11 @@
 """Tests for CLI HITL approval, feedback revision, and rejection in main.py."""
 
+import json
 from unittest.mock import MagicMock, patch
+import pytest
 from langgraph.checkpoint.memory import MemorySaver
-from main import run_cli_hitl_loop
+from main import _load_cli_reference_memory, run_cli_hitl_loop
+from src.web.storage import GcsArtifactStore
 
 
 def test_cli_hitl_direct_approval():
@@ -131,3 +134,39 @@ def test_cli_hitl_with_compiled_workflow_executes_executor_and_critic(
     assert "critic" in node_names
     exec_agent.invoke.assert_called_once()
     critic_agent.assert_called_once()
+
+
+def test_load_cli_reference_memory_uses_artifact_store_and_blocks_traversal(tmp_path):
+    from types import SimpleNamespace
+
+    db_path = str(tmp_path / "runs.sqlite")
+    from src.web.db import init_db, insert_run
+
+    init_db(db_path)
+    insert_run(
+        db_path,
+        "run_20261214_ref",
+        "2026-12-14T16:20:00",
+        "Baseline spectral",
+        "completed",
+        True,
+        "/mnt/data/a.fif",
+        name="baseline-gcs",
+    )
+
+    payload = json.dumps({"run_id": "run_20261214_ref", "analysis_plan": "PSD"})
+    fake_blob = SimpleNamespace(
+        exists=lambda: True,
+        download_as_bytes=lambda: payload.encode("utf-8"),
+        download_as_text=lambda encoding="utf-8": payload,
+    )
+    fake_bucket = SimpleNamespace(blob=lambda name: fake_blob if name == "output/run_20261214_ref/run_memory.json" else SimpleNamespace(exists=lambda: False))
+    fake_client = SimpleNamespace(bucket=lambda _name: fake_bucket)
+    gcs_store = GcsArtifactStore("cli-bucket", client=fake_client)
+
+    resolved_id, loaded = _load_cli_reference_memory(db_path, "baseline-gcs", gcs_store)
+    assert resolved_id == "run_20261214_ref"
+    assert loaded["analysis_plan"] == "PSD"
+
+    with pytest.raises(ValueError):
+        _load_cli_reference_memory(db_path, "../escape", gcs_store)

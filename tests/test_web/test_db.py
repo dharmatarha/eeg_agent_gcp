@@ -574,3 +574,33 @@ def test_postgres_adapter_queries_and_error_handling(monkeypatch):
     monkeypatch.setattr(db_mod, "_db_connection", _conflict_ctx)
     with pytest.raises(ValueError, match="already exists"):
         update_run_name(pg_dsn, "run_pg_1", "taken-name")
+
+
+def test_search_runs_matches_created_by(temp_db_path):
+    init_db(temp_db_path)
+    insert_run(
+        temp_db_path,
+        "run_creator_1",
+        "2026-12-14T16:00:00",
+        "PSD analysis",
+        "completed",
+        True,
+        "/mnt/data/a.fif",
+        created_by="alice@neuro.edu",
+    )
+    insert_run(
+        temp_db_path,
+        "run_creator_2",
+        "2026-12-14T16:05:00",
+        "PSD analysis",
+        "completed",
+        True,
+        "/mnt/data/b.fif",
+        created_by="bob@neuro.edu",
+    )
+
+    alice_hits = search_runs(temp_db_path, q="alice@neuro.edu")
+    assert [r["run_id"] for r in alice_hits] == ["run_creator_1"]
+
+    bob_hits = search_runs(temp_db_path, q="bob")
+    assert [r["run_id"] for r in bob_hits] == ["run_creator_2"]

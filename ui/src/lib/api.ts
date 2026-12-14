@@ -89,6 +89,7 @@ export interface ListRunsParams {
   q?: string;
   status?: string;
   approved_only?: boolean;
+  created_by?: string;
 }
 
 /** List or search past completed and active runs. */
@@ -97,6 +98,7 @@ export async function listRuns(params?: ListRunsParams): Promise<RunSummary[]> {
   if (params?.q?.trim()) qs.set("q", params.q.trim());
   if (params?.status) qs.set("status", params.status);
   if (params?.approved_only) qs.set("approved_only", "true");
+  if (params?.created_by?.trim()) qs.set("created_by", params.created_by.trim());
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
   const data = await fetchJson<{ runs: RunSummary[] }>(`/api/runs${suffix}`);
   return data.runs;
@@ -387,20 +389,32 @@ async function uploadBlobResumable(
           done = true;
           break;
         }
-        if (!isFinalChunk && chunkRes.status === 308) {
+        if (chunkRes.status === 308) {
           const rangeEnd = parseGcsRangeEnd(chunkRes.headers.get("Range"));
-          nextOffset =
-            rangeEnd !== null ? Math.min(end, Math.max(offset, rangeEnd + 1)) : end;
-          done = true;
-          break;
-        }
-
-        const isTransient =
-          chunkRes.status === 429 || chunkRes.status >= 500;
-        if (!isTransient || attempt >= RESUMABLE_MAX_RETRIES) {
-          throw new Error(
-            `Resumable upload chunk failed (${chunkRes.status}) for ${file.name}`
-          );
+          const candidateNext =
+            rangeEnd !== null
+              ? Math.min(end, rangeEnd + 1)
+              : !isFinalChunk
+                ? end
+                : offset;
+          if (candidateNext > offset) {
+            nextOffset = candidateNext;
+            done = true;
+            break;
+          }
+          if (attempt >= RESUMABLE_MAX_RETRIES) {
+            throw new Error(
+              `Resumable upload stalled at byte ${offset} for ${file.name}`
+            );
+          }
+        } else {
+          const isTransient =
+            chunkRes.status === 429 || chunkRes.status >= 500;
+          if (!isTransient || attempt >= RESUMABLE_MAX_RETRIES) {
+            throw new Error(
+              `Resumable upload chunk failed (${chunkRes.status}) for ${file.name}`
+            );
+          }
         }
       } else if (attempt >= RESUMABLE_MAX_RETRIES) {
         throw fetchErr instanceof Error
