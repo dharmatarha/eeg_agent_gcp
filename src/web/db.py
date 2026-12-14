@@ -19,6 +19,17 @@ def is_postgres_target(db_path: Optional[str]) -> bool:
     )
 
 
+def get_default_db_target(sqlite_fallback: Optional[str] = None) -> str:
+    """Return `DATABASE_URL` when configured, else `sqlite_fallback` or default SQLite path."""
+    env_db = os.environ.get("DATABASE_URL", "").strip()
+    if env_db:
+        return env_db
+    if sqlite_fallback:
+        return sqlite_fallback
+    project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    return os.path.join(project_root, "logs", "checkpoints.sqlite")
+
+
 def _ph(is_pg: bool) -> str:
     """Return SQL parameter placeholder for Postgres (`%s`) or SQLite (`?`)."""
     return "%s" if is_pg else "?"
@@ -273,36 +284,25 @@ def insert_run(
     )
 
     with _db_connection(db_path) as conn:
-        if is_pg:
-            placeholders = ", ".join([ph] * 10)
-            conn.execute(
-                f"""
-                INSERT INTO runs_index
-                (run_id, timestamp, directive, status, is_approved, data_path, name, summary, failure_reason, created_by)
-                VALUES ({placeholders})
-                ON CONFLICT (run_id) DO UPDATE SET
-                    timestamp = EXCLUDED.timestamp,
-                    directive = EXCLUDED.directive,
-                    status = EXCLUDED.status,
-                    is_approved = EXCLUDED.is_approved,
-                    data_path = EXCLUDED.data_path,
-                    name = EXCLUDED.name,
-                    summary = EXCLUDED.summary,
-                    failure_reason = EXCLUDED.failure_reason,
-                    created_by = EXCLUDED.created_by
-                """,
-                values,
-            )
-        else:
-            placeholders = ", ".join([ph] * 10)
-            conn.execute(
-                f"""
-                INSERT OR REPLACE INTO runs_index
-                (run_id, timestamp, directive, status, is_approved, data_path, name, summary, failure_reason, created_by)
-                VALUES ({placeholders})
-                """,
-                values,
-            )
+        placeholders = ", ".join([ph] * 10)
+        conn.execute(
+            f"""
+            INSERT INTO runs_index
+            (run_id, timestamp, directive, status, is_approved, data_path, name, summary, failure_reason, created_by)
+            VALUES ({placeholders})
+            ON CONFLICT (run_id) DO UPDATE SET
+                timestamp = EXCLUDED.timestamp,
+                directive = EXCLUDED.directive,
+                status = EXCLUDED.status,
+                is_approved = EXCLUDED.is_approved,
+                data_path = EXCLUDED.data_path,
+                name = EXCLUDED.name,
+                summary = EXCLUDED.summary,
+                failure_reason = EXCLUDED.failure_reason,
+                created_by = EXCLUDED.created_by
+            """,
+            values,
+        )
         logger.info("Inserted/updated run %s into index with status: %s", run_id, status)
 
 
@@ -496,6 +496,64 @@ def delete_run(db_path: str, run_id: str) -> bool:
     return deleted
 
 
+def _prune_run_checkpoints(conn, run_id: str, is_pg: bool) -> int:
+    """Prune intermediate checkpoints/writes (and unreferenced Postgres blobs) for a single run."""
+    ph = _ph(is_pg)
+    writes_table = "checkpoint_writes" if is_pg else "writes"
+    order_col = "checkpoint_id" if is_pg else "rowid"
+    pruned = 0
+
+    latest = None
+    if is_pg:
+        latest = conn.execute(
+            "SELECT checkpoint_id FROM checkpoints WHERE thread_id = %s AND checkpoint_ns = '' ORDER BY checkpoint_id DESC LIMIT 1",
+            (run_id,),
+        ).fetchone()
+    if not latest:
+        latest = conn.execute(
+            f"SELECT checkpoint_id FROM checkpoints WHERE thread_id = {ph} ORDER BY {order_col} DESC LIMIT 1",
+            (run_id,),
+        ).fetchone()
+    if not latest:
+        return 0
+
+    keep_id = latest[0]
+    for table in ("checkpoints", writes_table):
+        if _table_exists(conn, table, is_pg):
+            res = conn.execute(
+                f"DELETE FROM {table} WHERE thread_id = {ph} AND checkpoint_id != {ph}",
+                (run_id, keep_id),
+            )
+            pruned += res.rowcount or 0
+
+    if is_pg and _table_exists(conn, "checkpoint_blobs", True):
+        res = conn.execute(
+            """
+            DELETE FROM checkpoint_blobs cb
+            WHERE cb.thread_id = %s
+              AND NOT EXISTS (
+                SELECT 1
+                FROM checkpoints c,
+                     LATERAL jsonb_each_text(
+                       CASE
+                         WHEN jsonb_typeof(c.checkpoint->'channel_versions') = 'object'
+                         THEN c.checkpoint->'channel_versions'
+                         ELSE '{}'::jsonb
+                       END
+                     ) AS cv(channel, version)
+                WHERE c.thread_id = cb.thread_id
+                  AND c.checkpoint_ns = cb.checkpoint_ns
+                  AND cv.channel = cb.channel
+                  AND cv.version = cb.version
+              )
+            """,
+            (run_id,),
+        )
+        pruned += res.rowcount or 0
+
+    return pruned
+
+
 def prune_intermediate_checkpoints(db_path: str, run_id: str) -> int:
     """
     Prune intermediate LangGraph checkpoint/write rows for a completed run,
@@ -504,28 +562,12 @@ def prune_intermediate_checkpoints(db_path: str, run_id: str) -> int:
     is_pg = is_postgres_target(db_path)
     if not is_pg and not os.path.exists(db_path):
         return 0
-    ph = _ph(is_pg)
     pruned = 0
-    writes_table = "checkpoint_writes" if is_pg else "writes"
-    order_col = "checkpoint_id" if is_pg else "rowid"
     try:
         with _db_connection(db_path) as conn:
             if not _table_exists(conn, "checkpoints", is_pg):
                 return 0
-            latest = conn.execute(
-                f"SELECT checkpoint_id FROM checkpoints WHERE thread_id = {ph} ORDER BY {order_col} DESC LIMIT 1",
-                (run_id,),
-            ).fetchone()
-            if not latest:
-                return 0
-            keep_id = latest[0]
-            for table in ("checkpoints", writes_table):
-                if _table_exists(conn, table, is_pg):
-                    res = conn.execute(
-                        f"DELETE FROM {table} WHERE thread_id = {ph} AND checkpoint_id != {ph}",
-                        (run_id, keep_id),
-                    )
-                    pruned += res.rowcount or 0
+            pruned = _prune_run_checkpoints(conn, run_id, is_pg)
     except Exception as e:
         if not _is_db_error(e):
             raise
@@ -546,15 +588,12 @@ def prune_all_stale_checkpoints(db_path: str) -> int:
     is_pg = is_postgres_target(db_path)
     if not is_pg and not os.path.exists(db_path):
         return 0
-    ph = _ph(is_pg)
     total_deleted = 0
     orphan_tables = (
         ("checkpoints", "checkpoint_blobs", "checkpoint_writes")
         if is_pg
         else ("checkpoints", "writes")
     )
-    writes_table = "checkpoint_writes" if is_pg else "writes"
-    order_col = "checkpoint_id" if is_pg else "rowid"
     try:
         with _db_connection(db_path) as conn:
             if not _table_exists(conn, "checkpoints", is_pg):
@@ -574,20 +613,7 @@ def prune_all_stale_checkpoints(db_path: str) -> int:
                 ).fetchall()
             ]
             for run_id in terminal_ids:
-                latest = conn.execute(
-                    f"SELECT checkpoint_id FROM checkpoints WHERE thread_id = {ph} ORDER BY {order_col} DESC LIMIT 1",
-                    (run_id,),
-                ).fetchone()
-                if not latest:
-                    continue
-                keep_id = latest[0]
-                for table in ("checkpoints", writes_table):
-                    if _table_exists(conn, table, is_pg):
-                        res = conn.execute(
-                            f"DELETE FROM {table} WHERE thread_id = {ph} AND checkpoint_id != {ph}",
-                            (run_id, keep_id),
-                        )
-                        total_deleted += res.rowcount or 0
+                total_deleted += _prune_run_checkpoints(conn, run_id, is_pg)
     except Exception as e:
         if not _is_db_error(e):
             raise

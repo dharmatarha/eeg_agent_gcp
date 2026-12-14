@@ -10,7 +10,8 @@ def extract_iap_user_email(header_value: Optional[str]) -> Optional[str]:
     Parse Cloud IAP's `X-Goog-Authenticated-User-Email` header.
 
     IAP formats the value as `accounts.google.com:user@example.org`. Strips the
-    optional prefix, trims whitespace, lowercases, and returns None if invalid.
+    optional `accounts.google.com:` prefix, trims whitespace, lowercases, and
+    returns None if malformed or carrying an untrusted issuer prefix.
     """
     if not isinstance(header_value, str):
         return None
@@ -19,10 +20,22 @@ def extract_iap_user_email(header_value: Optional[str]) -> Optional[str]:
         return None
     if ":" in raw:
         prefix, remainder = raw.split(":", 1)
-        if prefix.strip().lower() == "accounts.google.com":
-            raw = remainder.strip()
+        if prefix.strip().lower() != "accounts.google.com":
+            return None
+        raw = remainder.strip()
+    if not raw or ":" in raw or any(ch.isspace() for ch in raw):
+        return None
     email = raw.lower()
-    if "@" not in email or email.startswith("@") or email.endswith("@"):
+    if email.count("@") != 1:
+        return None
+    local_part, domain = email.split("@", 1)
+    if (
+        not local_part
+        or not domain
+        or "." not in domain
+        or domain.startswith(".")
+        or domain.endswith(".")
+    ):
         return None
     return email
 

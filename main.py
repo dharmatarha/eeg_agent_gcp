@@ -10,7 +10,14 @@ from src.tools.metadata_extractor import metadata_extractor
 from src.utils.logging_config import setup_logging
 from src.utils.llm_output import parse_critic_verdict
 from src.utils.path_resolver import scan_non_bids_directory, to_container_data_path
-from src.web.db import init_db, insert_run, prune_intermediate_checkpoints, resolve_run_id
+from src.web.db import (
+    close_db_pools,
+    get_default_db_target,
+    init_db,
+    insert_run,
+    prune_intermediate_checkpoints,
+    resolve_run_id,
+)
 
 logger = logging.getLogger("eeg_agent.main")
 
@@ -108,7 +115,9 @@ def main():
             sys.exit(1)
             
     run_name = input("\nEnter an optional name for this run (press ENTER to skip): ").strip() or None
-    db_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "logs", "checkpoints.sqlite"))
+    db_path = get_default_db_target(
+        os.path.abspath(os.path.join(os.path.dirname(__file__), "logs", "checkpoints.sqlite"))
+    )
     init_db(db_path)
     if run_name and resolve_run_id(db_path, run_name):
         print(f"Error: Run name '{run_name}' is already in use.")
@@ -293,6 +302,7 @@ def main():
                 except Exception as e:
                     logger.debug("Skipping CLI sandbox kernel cleanup: %s", e)
         close_default_checkpointer()
+        close_db_pools()
 
 if __name__ == "__main__":
     main()

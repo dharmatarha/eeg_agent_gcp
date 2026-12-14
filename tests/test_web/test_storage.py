@@ -1,41 +1,55 @@
 """Unit tests for RunArtifactStore (LocalArtifactStore and GcsArtifactStore)."""
 
 from types import SimpleNamespace
+import base64
 import pytest
 
 from src.web.storage import (
     GcsArtifactStore,
     LocalArtifactStore,
+    decode_base64_image,
     get_artifact_store,
+    is_gcs_output_enabled,
+    make_plot_artifact_ref,
+    parse_plot_artifact_ref,
 )
 
 
+class NotFound(Exception):
+    pass
+
+
 class _FakeBlob:
-    def __init__(self, store_dict: dict[str, bytes], name: str):
+    def __init__(self, store_dict: dict[str, bytes], content_types: dict[str, str], name: str):
         self._store = store_dict
+        self._content_types = content_types
         self.name = name
 
     def upload_from_string(self, data: bytes, content_type: str = "") -> None:
         self._store[self.name] = bytes(data)
+        self._content_types[self.name] = content_type
 
     def download_as_bytes(self) -> bytes:
         if self.name not in self._store:
-            raise FileNotFoundError(self.name)
+            raise NotFound(self.name)
         return self._store[self.name]
 
     def exists(self) -> bool:
         return self.name in self._store
 
     def delete(self) -> None:
+        if self.name not in self._store:
+            raise NotFound(self.name)
         self._store.pop(self.name, None)
 
 
 class _FakeBucket:
-    def __init__(self, objects: dict[str, bytes]):
+    def __init__(self, objects: dict[str, bytes], content_types: dict[str, str]):
         self._objects = objects
+        self._content_types = content_types
 
     def blob(self, name: str) -> _FakeBlob:
-        return _FakeBlob(self._objects, name)
+        return _FakeBlob(self._objects, self._content_types, name)
 
     def list_blobs(self, prefix: str = ""):
         return [
@@ -51,9 +65,13 @@ class _FakeBucket:
 class _FakeGcsClient:
     def __init__(self):
         self.buckets: dict[str, dict[str, bytes]] = {}
+        self.content_types: dict[str, dict[str, str]] = {}
 
     def bucket(self, name: str) -> _FakeBucket:
-        return _FakeBucket(self.buckets.setdefault(name, {}))
+        return _FakeBucket(
+            self.buckets.setdefault(name, {}),
+            self.content_types.setdefault(name, {}),
+        )
 
 
 def test_local_artifact_store_roundtrip_and_confinement(tmp_path):
@@ -87,27 +105,62 @@ def test_gcs_artifact_store_roundtrip_and_confinement():
 
     uri = store.write_text(run_id, "run_memory.json", '{"ok": true}')
     assert uri == f"gs://test-bucket/output/{run_id}/run_memory.json"
+    store.write_text(run_id, "final_report.md", "# Title")
+    store.write_text(run_id, "analysis_pipeline.py", "import mne\n")
+    assert client.content_types["test-bucket"][f"output/{run_id}/run_memory.json"] == "application/json; charset=utf-8"
+    assert client.content_types["test-bucket"][f"output/{run_id}/final_report.md"] == "text/markdown; charset=utf-8"
+    assert client.content_types["test-bucket"][f"output/{run_id}/analysis_pipeline.py"] == "text/x-python; charset=utf-8"
+
     store.write_bytes(run_id, "plot_1.png", b"pngbytes", content_type="image/png")
 
     assert store.exists(run_id, "run_memory.json") is True
     assert store.read_text(run_id, "run_memory.json") == '{"ok": true}'
     assert store.read_bytes(run_id, "plot_1.png") == b"pngbytes"
-    assert store.list_files(run_id) == ["plot_1.png", "run_memory.json"]
+    assert store.list_files(run_id) == [
+        "analysis_pipeline.py",
+        "final_report.md",
+        "plot_1.png",
+        "run_memory.json",
+    ]
+
+    with pytest.raises(FileNotFoundError):
+        store.read_text(run_id, "missing.txt")
+    with pytest.raises(FileNotFoundError):
+        store.read_bytes(run_id, "missing.png")
 
     for bad_file in ("../secret", "/abs/path", "foo\\bar"):
         with pytest.raises(ValueError):
             store.read_bytes(run_id, bad_file)
 
-    assert store.delete_run_artifacts(run_id) == 2
+    assert store.delete_run_artifacts(run_id) == 4
     assert store.list_files(run_id) == []
 
 
 def test_get_artifact_store_selects_backend(monkeypatch, tmp_path):
     monkeypatch.delenv("GCS_OUTPUT_BUCKET", raising=False)
+    assert is_gcs_output_enabled() is False
     local_store = get_artifact_store(str(tmp_path))
     assert isinstance(local_store, LocalArtifactStore)
 
     monkeypatch.setenv("GCS_OUTPUT_BUCKET", "my-eeg-bucket")
+    assert is_gcs_output_enabled() is True
     gcs_store = get_artifact_store(str(tmp_path))
     assert isinstance(gcs_store, GcsArtifactStore)
     assert gcs_store.bucket_name == "my-eeg-bucket"
+
+
+def test_plot_artifact_ref_and_base64_helpers():
+    ref = make_plot_artifact_ref("plot_1.png")
+    assert ref == "artifact:plot_1.png"
+    assert parse_plot_artifact_ref(ref) == "plot_1.png"
+    assert parse_plot_artifact_ref("raw_base64_string") is None
+    assert parse_plot_artifact_ref(None) is None
+
+    with pytest.raises(ValueError):
+        make_plot_artifact_ref("../plot.png")
+    with pytest.raises(ValueError):
+        parse_plot_artifact_ref("artifact:../plot.png")
+
+    raw = b"\x89PNG\r\n"
+    encoded = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+    assert decode_base64_image(encoded) == raw

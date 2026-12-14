@@ -461,6 +461,36 @@ def test_created_by_persistence_and_migration(temp_db_path):
     assert get_run_by_id(temp_db_path, "run_bob")["created_by"] == "bob@lab.org"
 
 
+def test_sqlite_insert_run_upsert_preserves_distinct_run_on_name_conflict(temp_db_path):
+    """ON CONFLICT(run_id) DO UPDATE rejects conflicting run names without deleting existing rows."""
+    from src.web.db import get_default_db_target
+
+    init_db(temp_db_path)
+    insert_run(
+        db_path=temp_db_path,
+        run_id="run_first",
+        timestamp="2026-12-14T15:00:00",
+        directive="First",
+        status="completed",
+        is_approved=True,
+        data_path="/mnt/data/a.fif",
+        name="unique-name",
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_run(
+            db_path=temp_db_path,
+            run_id="run_second",
+            timestamp="2026-12-14T15:05:00",
+            directive="Second",
+            status="completed",
+            is_approved=True,
+            data_path="/mnt/data/b.fif",
+            name="UNIQUE-NAME",
+        )
+    assert get_run_by_id(temp_db_path, "run_first") is not None
+    assert get_default_db_target(temp_db_path) == temp_db_path
+
+
 def test_postgres_adapter_queries_and_error_handling(monkeypatch):
     """Exercise Postgres SQL paths (placeholders, ON CONFLICT, to_regclass, checkpoint_blobs) offline."""
     from contextlib import contextmanager
@@ -521,9 +551,10 @@ def test_postgres_adapter_queries_and_error_handling(monkeypatch):
 
     executed.clear()
     pruned = prune_intermediate_checkpoints(pg_dsn, "run_pg_1")
-    assert pruned == 2
-    assert any("ORDER BY checkpoint_id DESC LIMIT 1" in sql for sql, _ in executed)
+    assert pruned == 3
+    assert any("checkpoint_ns = ''" in sql and "ORDER BY checkpoint_id DESC LIMIT 1" in sql for sql, _ in executed)
     assert any("DELETE FROM checkpoint_writes" in sql for sql, _ in executed)
+    assert any("DELETE FROM checkpoint_blobs cb" in sql for sql, _ in executed)
 
     executed.clear()
     assert delete_run(pg_dsn, "run_pg_1") is True

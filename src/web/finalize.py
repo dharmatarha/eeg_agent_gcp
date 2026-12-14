@@ -185,6 +185,7 @@ def finalize_run(
     output_base_dir: Optional[str] = None,
     run_name: Optional[str] = None,
     use_llm_summary: Optional[bool] = None,
+    created_by: Optional[str] = None,
 ) -> dict:
     """
     Generate all output artifacts for a completed graph run.
@@ -266,6 +267,7 @@ def finalize_run(
         logger.info("Saved successful analysis pipeline script to %s", pipeline_path)
 
     clean_name = run_name.strip() if isinstance(run_name, str) and run_name.strip() else None
+    clean_creator = created_by.strip() if isinstance(created_by, str) and created_by.strip() else None
     should_use_llm = (not src_config.is_testing) if use_llm_summary is None else use_llm_summary
     summary = generate_run_summary(
         directive=directive,
@@ -365,6 +367,7 @@ def finalize_run(
         run_memory = {
             "thread_id": thread_id,
             "name": clean_name,
+            "created_by": clean_creator,
             "summary": summary,
             "timestamp": datetime.now().isoformat(),
             "user_directive": directive,
@@ -399,6 +402,7 @@ def finalize_run(
         "plot_files": plot_files,
         "memory_path": memory_path,
         "name": clean_name,
+        "created_by": clean_creator,
         "summary": summary,
         "is_approved": state_data.get("is_approved", False),
     }

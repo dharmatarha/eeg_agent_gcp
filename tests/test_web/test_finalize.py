@@ -269,13 +269,16 @@ class TestFinalizeRun:
             "ERP analysis",
             output_base_dir=str(tmp_path),
             run_name="erp-n400-run",
+            created_by="alice@lab.org",
         )
 
         assert result["name"] == "erp-n400-run"
+        assert result["created_by"] == "alice@lab.org"
         assert "sample.fif" in result["summary"]
         with open(result["memory_path"], "r") as f:
             memory = json.load(f)
         assert memory["name"] == "erp-n400-run"
+        assert memory["created_by"] == "alice@lab.org"
         assert memory["summary"] == result["summary"]
 
     def test_generate_run_summary_with_mock_llm_and_fallback(self):

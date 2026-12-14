@@ -669,7 +669,8 @@ async def get_auth_config(
     )
     return JSONResponse(
         content={
-            "delete_requires_admin_key": bool(admin_key),
+            "delete_requires_admin_key": bool(admin_key) and not is_admin,
+            "admin_key_enabled": bool(admin_key),
             "iap_admin_enabled": bool(iap_admins),
             "current_user_email": current_user_email,
             "is_admin": is_admin,
@@ -757,7 +758,7 @@ async def _cancel_active_run(run_id: str, reason: str = "Run cancelled by user."
     """Cancel the active run (accepts run_id or run name), notify observers, and clear lock."""
     global active_run
     db_target = _get_db_target()
-    resolved_id = resolve_run_id(db_target, run_id) or run_id
+    resolved_id = await asyncio.to_thread(resolve_run_id, db_target, run_id) or run_id
     if not active_run or active_run["run_id"] != resolved_id:
         return None
 
@@ -775,7 +776,9 @@ async def _cancel_active_run(run_id: str, reason: str = "Run cancelled by user."
     if run.get("task"):
         run["task"].cancel()
     active_run = None
-    update_run_status(db_target, resolved_id, RunPhase.FAILED.value, failure_reason="cancelled")
+    await asyncio.to_thread(
+        update_run_status, db_target, resolved_id, RunPhase.FAILED.value, failure_reason="cancelled"
+    )
     try:
         asyncio.get_running_loop().create_task(asyncio.to_thread(_cleanup_sandbox_kernel, True))
     except RuntimeError:
@@ -1104,6 +1107,7 @@ async def run_execution_loop(run_id: str):
             run["directive"],
             OUTPUT_DIR,
             run.get("name"),
+            created_by=run.get("created_by"),
         )
         await asyncio.to_thread(prune_intermediate_checkpoints, db_target, run_id)
         update_run_status(db_target, run_id, RunPhase.COMPLETED.value, is_approved=result.get("is_approved"))
@@ -1207,7 +1211,7 @@ async def create_run(
 
         # Validate optional run name uniqueness
         clean_name = req.name.strip() if isinstance(req.name, str) and req.name.strip() else None
-        if clean_name and resolve_run_id(db_target, clean_name):
+        if clean_name and await asyncio.to_thread(resolve_run_id, db_target, clean_name):
             raise HTTPException(
                 status_code=409,
                 detail=f"Run name '{clean_name}' is already in use.",
@@ -1275,7 +1279,8 @@ async def create_run(
         }
 
         # Insert into database index
-        insert_run(
+        await asyncio.to_thread(
+            insert_run,
             db_path=db_target,
             run_id=thread_id,
             timestamp=datetime.now().isoformat(),
@@ -1540,7 +1545,7 @@ async def get_run_state(run_id: str):
 async def regenerate_run_summary(run_id: str):
     """Generate or regenerate a short summary for a completed run."""
     db_target = _get_db_target()
-    resolved_id = resolve_run_id(db_target, run_id) or run_id
+    resolved_id = await asyncio.to_thread(resolve_run_id, db_target, run_id) or run_id
     run_dir = _resolve_safe_run_dir(resolved_id)
     memory_path = os.path.join(run_dir, "run_memory.json")
     if not os.path.exists(memory_path):
@@ -1577,8 +1582,8 @@ async def regenerate_run_summary(run_id: str):
         code_count,
         plot_count,
     )
-    update_run_summary(db_target, resolved_id, summary)
-    _update_run_memory_fields(resolved_id, {"summary": summary})
+    await asyncio.to_thread(update_run_summary, db_target, resolved_id, summary)
+    await asyncio.to_thread(_update_run_memory_fields, resolved_id, {"summary": summary})
     return JSONResponse(content={"run_id": resolved_id, "summary": summary})
 
 
@@ -1632,7 +1637,7 @@ async def get_run_plot(run_id: str, filename: str):
             status_code=400,
             detail="Only image plot files (.png, .jpg, .jpeg, .webp) can be served from this endpoint.",
         )
-    resolved_id = resolve_run_id(_get_db_target(), run_id) or run_id
+    resolved_id = await asyncio.to_thread(resolve_run_id, _get_db_target(), run_id) or run_id
     run_dir = _resolve_safe_run_dir(resolved_id)
     filepath = os.path.realpath(os.path.abspath(os.path.join(run_dir, filename)))
     if os.path.commonpath([run_dir, filepath]) != run_dir or filepath == run_dir:
@@ -1676,7 +1681,7 @@ def _accept_hitl_decision(run: dict, decision: Any, feedback: Any) -> tuple[bool
 @app.post("/api/runs/{run_id}/hitl")
 async def submit_hitl_decision(run_id: str, req: HitlDecisionRequest):
     """Submit an HITL plan approval, revision feedback, or rejection over REST."""
-    resolved_id = resolve_run_id(_get_db_target(), run_id) or run_id
+    resolved_id = await asyncio.to_thread(resolve_run_id, _get_db_target(), run_id) or run_id
     if not active_run or active_run["run_id"] != resolved_id:
         raise HTTPException(status_code=404, detail="Run not found or not active.")
     ok, status_code, detail = _accept_hitl_decision(active_run, req.decision, req.feedback)
@@ -1707,7 +1712,7 @@ async def delete_run(
 ):
     """Permanently delete a past run (database entry, checkpoints, and output artifacts)."""
     db_target = _get_db_target()
-    resolved_id = resolve_run_id(db_target, run_id) or run_id
+    resolved_id = await asyncio.to_thread(resolve_run_id, db_target, run_id) or run_id
     if active_run and active_run["run_id"] == resolved_id:
         raise HTTPException(
             status_code=409,
@@ -1721,7 +1726,7 @@ async def delete_run(
 
     target_dir = _resolve_safe_run_dir(resolved_id)
 
-    run_record = get_run_by_id(db_target, resolved_id)
+    run_record = await asyncio.to_thread(get_run_by_id, db_target, resolved_id)
     dir_exists = os.path.isdir(target_dir)
     if not run_record and not dir_exists:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
@@ -1749,7 +1754,7 @@ async def stream_run(websocket: WebSocket, run_id: str, last_seq: int = Query(0,
     """
     await websocket.accept()
 
-    resolved_id = resolve_run_id(_get_db_target(), run_id) or run_id
+    resolved_id = await asyncio.to_thread(resolve_run_id, _get_db_target(), run_id) or run_id
 
     # Validate that this run exists and is the active run
     if not active_run or active_run["run_id"] != resolved_id:

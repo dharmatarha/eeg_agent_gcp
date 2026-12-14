@@ -1,10 +1,15 @@
 """Artifact storage abstraction supporting local disk and Google Cloud Storage."""
 
 from abc import ABC, abstractmethod
+import base64
 import os
 import posixpath
+import re
 import shutil
+import threading
 from typing import Any, Optional
+
+PLOT_ARTIFACT_PREFIX = "artifact:"
 
 
 def _validate_run_id(run_id: str) -> str:
@@ -32,11 +37,72 @@ def _validate_rel_path(filename: str) -> str:
     return posixpath.normpath(clean)
 
 
+def make_plot_artifact_ref(filename: str) -> str:
+    """Create a lightweight artifact reference string (`artifact:<filename>`) for a saved plot."""
+    if not isinstance(filename, str):
+        raise ValueError("Plot filename must be a string.")
+    clean = filename.strip()
+    if not clean or "/" in clean or "\\" in clean or ".." in clean or "\x00" in clean:
+        raise ValueError(f"Invalid plot filename: {filename!r}")
+    return f"{PLOT_ARTIFACT_PREFIX}{clean}"
+
+
+def parse_plot_artifact_ref(value: Any) -> Optional[str]:
+    """Return the validated filename if `value` is an `artifact:<filename>` reference."""
+    if not isinstance(value, str) or not value.startswith(PLOT_ARTIFACT_PREFIX):
+        return None
+    filename = value[len(PLOT_ARTIFACT_PREFIX) :].strip()
+    if not filename or "/" in filename or "\\" in filename or ".." in filename or "\x00" in filename:
+        raise ValueError(f"Invalid plot artifact reference: {value!r}")
+    return filename
+
+
+def decode_base64_image(img_b64: str) -> bytes:
+    """Decode a raw or `data:image/...;base64,` prefixed base64 image string into bytes."""
+    if not isinstance(img_b64, str):
+        raise ValueError("Base64 image payload must be a string.")
+    cleaned = re.sub(r"^data:image/[^;]+;base64,", "", img_b64.strip(), flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", "", cleaned)
+    if not cleaned:
+        raise ValueError("Empty base64 image payload.")
+    return base64.b64decode(cleaned)
+
+
+def _infer_text_content_type(filename: str) -> str:
+    """Return an explicit UTF-8 MIME type based on text artifact extension."""
+    ext = posixpath.splitext(filename.lower())[1]
+    return {
+        ".md": "text/markdown; charset=utf-8",
+        ".json": "application/json; charset=utf-8",
+        ".py": "text/x-python; charset=utf-8",
+    }.get(ext, "text/plain; charset=utf-8")
+
+
+def _is_gcs_not_found(exc: Exception) -> bool:
+    """Return True if an exception represents a missing GCS object."""
+    if isinstance(exc, FileNotFoundError):
+        return True
+    try:
+        from google.api_core.exceptions import NotFound
+
+        if isinstance(exc, NotFound):
+            return True
+    except ImportError:
+        pass
+    return type(exc).__name__ == "NotFound"
+
+
 class RunArtifactStore(ABC):
     """Interface for storing and reading per-run output artifacts."""
 
     @abstractmethod
-    def write_text(self, run_id: str, filename: str, content: str) -> str:
+    def write_text(
+        self,
+        run_id: str,
+        filename: str,
+        content: str,
+        content_type: Optional[str] = None,
+    ) -> str:
         """Persist UTF-8 text and return an identifier/URI."""
 
     @abstractmethod
@@ -99,11 +165,27 @@ class LocalArtifactStore(RunArtifactStore):
             raise ValueError(f"Artifact path escapes run directory: {filename!r}")
         return target
 
-    def write_text(self, run_id: str, filename: str, content: str) -> str:
+    def write_text(
+        self,
+        run_id: str,
+        filename: str,
+        content: str,
+        content_type: Optional[str] = None,
+    ) -> str:
         path = self._resolve_file(run_id, filename)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(content)
+        tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write(content)
+            os.replace(tmp_path, path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
         return path
 
     def read_text(self, run_id: str, filename: str) -> str:
@@ -120,8 +202,18 @@ class LocalArtifactStore(RunArtifactStore):
     ) -> str:
         path = self._resolve_file(run_id, filename)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "wb") as f:
-            f.write(data)
+        tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(tmp_path, "wb") as f:
+                f.write(data)
+            os.replace(tmp_path, path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
         return path
 
     def read_bytes(self, run_id: str, filename: str) -> bytes:
@@ -186,16 +278,28 @@ class GcsArtifactStore(RunArtifactStore):
     def _blob_name(self, run_id: str, filename: str) -> str:
         return f"{self._run_prefix(run_id)}{_validate_rel_path(filename)}"
 
-    def write_text(self, run_id: str, filename: str, content: str) -> str:
+    def write_text(
+        self,
+        run_id: str,
+        filename: str,
+        content: str,
+        content_type: Optional[str] = None,
+    ) -> str:
         blob_name = self._blob_name(run_id, filename)
         blob = self._get_bucket().blob(blob_name)
-        blob.upload_from_string(content.encode("utf-8"), content_type="text/plain; charset=utf-8")
+        resolved_ct = content_type or _infer_text_content_type(filename)
+        blob.upload_from_string(content.encode("utf-8"), content_type=resolved_ct)
         return f"gs://{self.bucket_name}/{blob_name}"
 
     def read_text(self, run_id: str, filename: str) -> str:
         blob_name = self._blob_name(run_id, filename)
         blob = self._get_bucket().blob(blob_name)
-        return blob.download_as_bytes().decode("utf-8")
+        try:
+            return blob.download_as_bytes().decode("utf-8")
+        except Exception as e:
+            if _is_gcs_not_found(e):
+                raise FileNotFoundError(blob_name) from e
+            raise
 
     def write_bytes(
         self,
@@ -212,7 +316,12 @@ class GcsArtifactStore(RunArtifactStore):
     def read_bytes(self, run_id: str, filename: str) -> bytes:
         blob_name = self._blob_name(run_id, filename)
         blob = self._get_bucket().blob(blob_name)
-        return blob.download_as_bytes()
+        try:
+            return blob.download_as_bytes()
+        except Exception as e:
+            if _is_gcs_not_found(e):
+                raise FileNotFoundError(blob_name) from e
+            raise
 
     def exists(self, run_id: str, filename: str) -> bool:
         try:
@@ -236,9 +345,20 @@ class GcsArtifactStore(RunArtifactStore):
         run_prefix = self._run_prefix(run_id)
         bucket = self._get_bucket()
         blobs = list(bucket.list_blobs(prefix=run_prefix))
+        deleted = 0
         for blob in blobs:
-            blob.delete()
-        return len(blobs)
+            try:
+                blob.delete()
+                deleted += 1
+            except Exception as e:
+                if not _is_gcs_not_found(e):
+                    raise
+        return deleted
+
+
+def is_gcs_output_enabled() -> bool:
+    """Return True when `GCS_OUTPUT_BUCKET` is configured to a non-empty bucket name."""
+    return bool(os.environ.get("GCS_OUTPUT_BUCKET", "").strip())
 
 
 def get_artifact_store(output_dir: Optional[str] = None) -> RunArtifactStore:

@@ -492,6 +492,22 @@ class TestDeleteRun:
             headers={"X-Goog-Authenticated-User-Email": "accounts.google.com:PI@Lab.Org"},
         ).status_code == 200
 
+        # When both ADMIN_API_KEY and IAP_ADMIN_EMAILS are configured, IAP admins are not prompted for a key
+        monkeypatch.setenv("ADMIN_API_KEY", "super-secret")
+        non_admin_both = client.get(
+            "/api/config/auth",
+            headers={"X-Goog-Authenticated-User-Email": "accounts.google.com:student@lab.org"},
+        ).json()
+        assert non_admin_both["delete_requires_admin_key"] is True
+        assert non_admin_both["admin_key_enabled"] is True
+
+        admin_both = client.get(
+            "/api/config/auth",
+            headers={"X-Goog-Authenticated-User-Email": "accounts.google.com:PI@Lab.Org"},
+        ).json()
+        assert admin_both["is_admin"] is True
+        assert admin_both["delete_requires_admin_key"] is False
+
 
 class TestRunNamesSummariesAndSearch:
     """Tests for run naming, summary endpoints, and search filtering."""

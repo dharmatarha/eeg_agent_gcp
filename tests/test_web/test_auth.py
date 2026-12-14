@@ -15,6 +15,10 @@ def test_extract_iap_user_email():
     assert extract_iap_user_email("") is None
     assert extract_iap_user_email("accounts.google.com:not-an-email") is None
     assert extract_iap_user_email("@example.com") is None
+    assert extract_iap_user_email("evil.com:admin@lab.org") is None
+    assert extract_iap_user_email("accounts.google.com:bad user@lab.org") is None
+    assert extract_iap_user_email("a@b@lab.org") is None
+    assert extract_iap_user_email("user@localhost") is None
 
 
 def test_get_iap_admin_emails(monkeypatch):
