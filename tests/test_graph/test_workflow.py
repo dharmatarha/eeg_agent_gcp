@@ -495,3 +495,25 @@ def test_critic_node_requests_cache_only_runtime_info(mock_probe, mock_get_criti
     critic_node({"execution_logs": [], "generated_plots": []})
     mock_probe.assert_called_once_with(cache_only=True)
 
+
+def test_get_default_checkpointer_postgres_caches_and_closes():
+    from src.graph.workflow import get_default_checkpointer, close_default_checkpointer
+
+    dsn = "postgresql://eeg_app:pw@127.0.0.1:5432/eeg_agent"
+    mock_pool = MagicMock()
+    mock_saver = MagicMock()
+
+    with patch("psycopg_pool.ConnectionPool", return_value=mock_pool) as mock_pool_cls, \
+         patch("langgraph.checkpoint.postgres.PostgresSaver", return_value=mock_saver) as mock_saver_cls:
+        saver1 = get_default_checkpointer(dsn)
+        saver2 = get_default_checkpointer(dsn)
+
+        assert saver1 is mock_saver
+        assert saver2 is mock_saver
+        mock_pool_cls.assert_called_once()
+        mock_saver_cls.assert_called_once_with(mock_pool)
+        mock_saver.setup.assert_called_once()
+
+        close_default_checkpointer(dsn)
+        mock_pool.close.assert_called_once()
+

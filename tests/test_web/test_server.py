@@ -462,6 +462,36 @@ class TestDeleteRun:
         resp_ok = client.delete(f"/api/runs/{run_id}", headers={"X-Admin-Key": "secret-admin-key"})
         assert resp_ok.status_code == 200
 
+    def test_iap_admin_email_gate_on_delete_and_auth_config(self, client, output_dir, monkeypatch):
+        """IAP_ADMIN_EMAILS gates DELETE /api/runs/{run_id} and populates /api/config/auth."""
+        monkeypatch.delenv("ADMIN_API_KEY", raising=False)
+        monkeypatch.setenv("IAP_ADMIN_EMAILS", "pi@lab.org")
+
+        auth_non_admin = client.get(
+            "/api/config/auth",
+            headers={"X-Goog-Authenticated-User-Email": "accounts.google.com:student@lab.org"},
+        ).json()
+        assert auth_non_admin["iap_admin_enabled"] is True
+        assert auth_non_admin["current_user_email"] == "student@lab.org"
+        assert auth_non_admin["is_admin"] is False
+
+        auth_admin = client.get(
+            "/api/config/auth",
+            headers={"X-Goog-Authenticated-User-Email": "accounts.google.com:PI@Lab.Org"},
+        ).json()
+        assert auth_admin["is_admin"] is True
+
+        run_id = "run_20260701_120000_abc12345"
+        assert client.delete(
+            f"/api/runs/{run_id}",
+            headers={"X-Goog-Authenticated-User-Email": "accounts.google.com:student@lab.org"},
+        ).status_code == 403
+
+        assert client.delete(
+            f"/api/runs/{run_id}",
+            headers={"X-Goog-Authenticated-User-Email": "accounts.google.com:PI@Lab.Org"},
+        ).status_code == 200
+
 
 class TestRunNamesSummariesAndSearch:
     """Tests for run naming, summary endpoints, and search filtering."""
@@ -495,6 +525,34 @@ class TestRunNamesSummariesAndSearch:
             },
         )
         assert dup.status_code == 409
+
+    def test_create_run_records_iap_creator_and_filters_by_created_by(self, client):
+        import src.web.server as server
+
+        server.active_run = None
+        resp = client.post(
+            "/api/runs",
+            headers={"X-Goog-Authenticated-User-Email": "accounts.google.com:Alice@Lab.Org"},
+            json={
+                "data_path": "sample.fif",
+                "directive": "Creator attribution test",
+            },
+        )
+        assert resp.status_code == 200
+        created = resp.json()
+        assert created["created_by"] == "alice@lab.org"
+        run_id = created["run_id"]
+
+        if server.active_run and server.active_run["task"]:
+            server.active_run["task"].cancel()
+        server.active_run = None
+
+        mine = client.get("/api/runs", params={"created_by": "alice@lab.org"}).json()["runs"]
+        assert [r["run_id"] for r in mine] == [run_id]
+        others = client.get("/api/runs", params={"created_by": "bob@lab.org"}).json()["runs"]
+        assert others == []
+        state = client.get(f"/api/runs/{run_id}/state").json()
+        assert state["created_by"] == "alice@lab.org"
 
     def test_rename_search_and_reference_by_name(self, client, output_dir):
         import src.web.server as server

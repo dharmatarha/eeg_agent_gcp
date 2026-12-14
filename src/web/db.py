@@ -3,13 +3,99 @@ import json
 import logging
 import os
 import sqlite3
+import threading
 from typing import Optional, List, Dict, Any
 
 logger = logging.getLogger("eeg_agent.web.db")
 
+_PG_POOL_LOCK = threading.Lock()
+_PG_POOLS: dict[str, Any] = {}
+
+
+def is_postgres_target(db_path: Optional[str]) -> bool:
+    """Return True if `db_path` is a PostgreSQL connection URI."""
+    return isinstance(db_path, str) and db_path.strip().lower().startswith(
+        ("postgresql://", "postgres://")
+    )
+
+
+def _ph(is_pg: bool) -> str:
+    """Return SQL parameter placeholder for Postgres (`%s`) or SQLite (`?`)."""
+    return "%s" if is_pg else "?"
+
+
+def _is_integrity_error(exc: Exception) -> bool:
+    """Return True for SQLite IntegrityError or Postgres UniqueViolation / IntegrityError."""
+    if isinstance(exc, sqlite3.IntegrityError):
+        return True
+    try:
+        from psycopg import errors as pg_errors
+
+        if isinstance(exc, pg_errors.IntegrityError):
+            return True
+    except ImportError:
+        pass
+    return type(exc).__name__ in {"UniqueViolation", "IntegrityError"}
+
+
+def _is_db_error(exc: Exception) -> bool:
+    """Return True for recoverable SQLite or psycopg database/operational errors."""
+    if isinstance(exc, sqlite3.Error):
+        return True
+    try:
+        import psycopg
+
+        if isinstance(exc, psycopg.Error):
+            return True
+    except ImportError:
+        pass
+    return False
+
+
+def _get_pg_pool(dsn: str):
+    """Return a cached psycopg_pool.ConnectionPool for `dsn`."""
+    clean_dsn = dsn.strip()
+    with _PG_POOL_LOCK:
+        pool = _PG_POOLS.get(clean_dsn)
+        if pool is not None:
+            return pool
+
+        from psycopg_pool import ConnectionPool
+
+        pool = ConnectionPool(
+            conninfo=clean_dsn,
+            min_size=1,
+            max_size=4,
+            kwargs={"prepare_threshold": 0},
+            check=ConnectionPool.check_connection,
+            open=True,
+        )
+        _PG_POOLS[clean_dsn] = pool
+        return pool
+
+
+def close_db_pools(db_path: Optional[str] = None) -> None:
+    """Close cached PostgreSQL connection pool(s)."""
+    with _PG_POOL_LOCK:
+        if db_path is not None:
+            pool = _PG_POOLS.pop(db_path.strip(), None)
+            if pool is not None:
+                try:
+                    pool.close()
+                except Exception:
+                    pass
+            return
+
+        for pool in list(_PG_POOLS.values()):
+            try:
+                pool.close()
+            except Exception:
+                pass
+        _PG_POOLS.clear()
+
 
 def _get_connection(db_path: str) -> sqlite3.Connection:
-    """Return a database connection with busy_timeout configured."""
+    """Return a SQLite database connection with busy_timeout configured."""
     conn = sqlite3.connect(db_path, check_same_thread=False)
     conn.execute("PRAGMA busy_timeout = 5000")
     return conn
@@ -17,7 +103,14 @@ def _get_connection(db_path: str) -> sqlite3.Connection:
 
 @contextmanager
 def _db_connection(db_path: str):
-    """Open a SQLite connection, commit/rollback transaction, and always close it."""
+    """Open a SQLite or PostgreSQL connection, commit/rollback transaction, and close/return it."""
+    if is_postgres_target(db_path):
+        pool = _get_pg_pool(db_path)
+        with pool.connection() as conn:
+            with conn.transaction():
+                yield conn
+        return
+
     conn = _get_connection(db_path)
     try:
         yield conn
@@ -30,8 +123,8 @@ def _db_connection(db_path: str):
 
 
 def _reclaim_sqlite_space(db_path: str, allow_full_vacuum: bool = False) -> None:
-    """Reclaim freed pages using incremental vacuum (or full VACUUM when needed)."""
-    if not os.path.exists(db_path):
+    """Reclaim freed SQLite pages using incremental vacuum (or full VACUUM when needed)."""
+    if is_postgres_target(db_path) or not os.path.exists(db_path):
         return
     conn = None
     try:
@@ -50,6 +143,7 @@ def _reclaim_sqlite_space(db_path: str, allow_full_vacuum: bool = False) -> None
     finally:
         if conn is not None:
             conn.close()
+
 
 def _normalize_name(name: Optional[str]) -> Optional[str]:
     """Strip whitespace from a run name and normalize empty strings to None."""
@@ -76,42 +170,63 @@ def _row_to_run_dict(row: tuple) -> Dict[str, Any]:
         "name": row[6] if len(row) > 6 else None,
         "summary": row[7] if len(row) > 7 else None,
         "failure_reason": row[8] if len(row) > 8 else None,
+        "created_by": row[9] if len(row) > 9 else None,
     }
+
+
+def _table_exists(conn, table_name: str, is_pg: bool) -> bool:
+    """Return True if `table_name` exists in the target database."""
+    if is_pg:
+        row = conn.execute("SELECT to_regclass(%s)", (table_name,)).fetchone()
+        return bool(row and row[0] is not None)
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table_name,),
+    ).fetchone()
+    return row is not None
 
 
 def init_db(db_path: str) -> None:
     """Initialize the runs index database, run schema migrations, and create indexes."""
-    db_dir = os.path.dirname(os.path.abspath(db_path))
-    os.makedirs(db_dir, exist_ok=True)
-    
+    is_pg = is_postgres_target(db_path)
+    if not is_pg:
+        db_dir = os.path.dirname(os.path.abspath(db_path))
+        os.makedirs(db_dir, exist_ok=True)
+
     with _db_connection(db_path) as conn:
-        try:
-            conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
-            conn.execute("PRAGMA journal_mode = WAL")
-        except sqlite3.OperationalError:
-            pass
+        if not is_pg:
+            try:
+                conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+                conn.execute("PRAGMA journal_mode = WAL")
+            except sqlite3.OperationalError:
+                pass
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS runs_index (
                 run_id TEXT PRIMARY KEY,
                 timestamp TEXT NOT NULL,
                 directive TEXT NOT NULL,
                 status TEXT NOT NULL,
-                is_approved INTEGER, -- NULL, 0 (False), or 1 (True)
+                is_approved INTEGER,
                 data_path TEXT NOT NULL,
                 name TEXT,
                 summary TEXT,
-                failure_reason TEXT
+                failure_reason TEXT,
+                created_by TEXT
             )
         """)
-        existing_cols = {
-            row[1] for row in conn.execute("PRAGMA table_info(runs_index)").fetchall()
-        }
-        if "name" not in existing_cols:
-            conn.execute("ALTER TABLE runs_index ADD COLUMN name TEXT")
-        if "summary" not in existing_cols:
-            conn.execute("ALTER TABLE runs_index ADD COLUMN summary TEXT")
-        if "failure_reason" not in existing_cols:
-            conn.execute("ALTER TABLE runs_index ADD COLUMN failure_reason TEXT")
+
+        if is_pg:
+            for col in ("name", "summary", "failure_reason", "created_by"):
+                conn.execute(f"ALTER TABLE runs_index ADD COLUMN IF NOT EXISTS {col} TEXT")
+        else:
+            existing_cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(runs_index)").fetchall()
+            }
+            for col in ("name", "summary", "failure_reason", "created_by"):
+                if col not in existing_cols:
+                    conn.execute(f"ALTER TABLE runs_index ADD COLUMN {col} TEXT")
+
         conn.execute(
             """
             CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_name_unique
@@ -119,7 +234,8 @@ def init_db(db_path: str) -> None:
             WHERE name IS NOT NULL AND name != ''
             """
         )
-        logger.info("Database schema initialized at %s", db_path)
+        logger.info("Database schema initialized (%s).", "postgresql" if is_pg else db_path)
+
 
 def insert_run(
     db_path: str,
@@ -132,23 +248,63 @@ def insert_run(
     name: Optional[str] = None,
     summary: Optional[str] = None,
     failure_reason: Optional[str] = None,
+    created_by: Optional[str] = None,
 ) -> None:
-    """Insert a new run record into the database."""
+    """Insert or update a run record into `runs_index`."""
+    is_pg = is_postgres_target(db_path)
+    ph = _ph(is_pg)
     approved_val = None
     if is_approved is not None:
         approved_val = 1 if is_approved else 0
     clean_name = _normalize_name(name)
-        
+    clean_creator = _normalize_name(created_by)
+
+    values = (
+        run_id,
+        timestamp,
+        directive,
+        status,
+        approved_val,
+        data_path,
+        clean_name,
+        summary,
+        failure_reason,
+        clean_creator,
+    )
+
     with _db_connection(db_path) as conn:
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO runs_index 
-            (run_id, timestamp, directive, status, is_approved, data_path, name, summary, failure_reason)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (run_id, timestamp, directive, status, approved_val, data_path, clean_name, summary, failure_reason)
-        )
+        if is_pg:
+            placeholders = ", ".join([ph] * 10)
+            conn.execute(
+                f"""
+                INSERT INTO runs_index
+                (run_id, timestamp, directive, status, is_approved, data_path, name, summary, failure_reason, created_by)
+                VALUES ({placeholders})
+                ON CONFLICT (run_id) DO UPDATE SET
+                    timestamp = EXCLUDED.timestamp,
+                    directive = EXCLUDED.directive,
+                    status = EXCLUDED.status,
+                    is_approved = EXCLUDED.is_approved,
+                    data_path = EXCLUDED.data_path,
+                    name = EXCLUDED.name,
+                    summary = EXCLUDED.summary,
+                    failure_reason = EXCLUDED.failure_reason,
+                    created_by = EXCLUDED.created_by
+                """,
+                values,
+            )
+        else:
+            placeholders = ", ".join([ph] * 10)
+            conn.execute(
+                f"""
+                INSERT OR REPLACE INTO runs_index
+                (run_id, timestamp, directive, status, is_approved, data_path, name, summary, failure_reason, created_by)
+                VALUES ({placeholders})
+                """,
+                values,
+            )
         logger.info("Inserted/updated run %s into index with status: %s", run_id, status)
+
 
 def update_run_status(
     db_path: str,
@@ -158,19 +314,20 @@ def update_run_status(
     failure_reason: Optional[str] = None,
 ) -> None:
     """Update status and optionally is_approved / failure_reason for a run."""
-    assignments = ["status = ?"]
+    ph = _ph(is_postgres_target(db_path))
+    assignments = [f"status = {ph}"]
     params: List[Any] = [status]
     if is_approved is not None:
-        assignments.append("is_approved = ?")
+        assignments.append(f"is_approved = {ph}")
         params.append(1 if is_approved else 0)
     if failure_reason is not None:
-        assignments.append("failure_reason = ?")
+        assignments.append(f"failure_reason = {ph}")
         params.append(failure_reason)
     params.append(run_id)
 
     with _db_connection(db_path) as conn:
         conn.execute(
-            f"UPDATE runs_index SET {', '.join(assignments)} WHERE run_id = ?",
+            f"UPDATE runs_index SET {', '.join(assignments)} WHERE run_id = {ph}",
             params,
         )
         logger.info("Updated run %s status to: %s", run_id, status)
@@ -181,20 +338,23 @@ def resolve_run_id(db_path: str, identifier: str) -> Optional[str]:
     ident = (identifier or "").strip()
     if not ident:
         return None
+    ph = _ph(is_postgres_target(db_path))
     try:
         with _db_connection(db_path) as conn:
             row = conn.execute(
-                "SELECT run_id FROM runs_index WHERE run_id = ?",
+                f"SELECT run_id FROM runs_index WHERE run_id = {ph}",
                 (ident,),
             ).fetchone()
             if row:
                 return row[0]
             row = conn.execute(
-                "SELECT run_id FROM runs_index WHERE lower(name) = lower(?) AND name IS NOT NULL AND name != ''",
+                f"SELECT run_id FROM runs_index WHERE lower(name) = lower({ph}) AND name IS NOT NULL AND name != ''",
                 (ident,),
             ).fetchone()
             return row[0] if row else None
-    except sqlite3.OperationalError as e:
+    except Exception as e:
+        if not _is_db_error(e):
+            raise
         logger.error("Failed to resolve run identifier '%s': %s", ident, e)
         return None
 
@@ -202,22 +362,26 @@ def resolve_run_id(db_path: str, identifier: str) -> Optional[str]:
 def update_run_name(db_path: str, run_id: str, name: Optional[str]) -> bool:
     """Update a run's human-readable name. Raises ValueError if name is already in use."""
     clean_name = _normalize_name(name)
+    ph = _ph(is_postgres_target(db_path))
     try:
         with _db_connection(db_path) as conn:
             cursor = conn.execute(
-                "UPDATE runs_index SET name = ? WHERE run_id = ?",
+                f"UPDATE runs_index SET name = {ph} WHERE run_id = {ph}",
                 (clean_name, run_id),
             )
             return (cursor.rowcount or 0) > 0
-    except sqlite3.IntegrityError as e:
-        raise ValueError(f"Run name '{clean_name}' already exists.") from e
+    except Exception as e:
+        if _is_integrity_error(e):
+            raise ValueError(f"Run name '{clean_name}' already exists.") from e
+        raise
 
 
 def update_run_summary(db_path: str, run_id: str, summary: Optional[str]) -> bool:
     """Update a run's short summary in runs_index."""
+    ph = _ph(is_postgres_target(db_path))
     with _db_connection(db_path) as conn:
         cursor = conn.execute(
-            "UPDATE runs_index SET summary = ? WHERE run_id = ?",
+            f"UPDATE runs_index SET summary = {ph} WHERE run_id = {ph}",
             (summary, run_id),
         )
         return (cursor.rowcount or 0) > 0
@@ -228,8 +392,10 @@ def search_runs(
     q: Optional[str] = None,
     status: Optional[str] = None,
     approved_only: bool = False,
+    created_by: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Query runs_index with optional multi-token search and status/approval filters."""
+    """Query runs_index with optional multi-token search and status/approval/creator filters."""
+    ph = _ph(is_postgres_target(db_path))
     clauses: List[str] = []
     params: List[Any] = []
 
@@ -238,24 +404,28 @@ def search_runs(
             like_val = f"%{token}%"
             clauses.append(
                 "("
-                "lower(run_id) LIKE ? OR "
-                "lower(COALESCE(name, '')) LIKE ? OR "
-                "lower(directive) LIKE ? OR "
-                "lower(COALESCE(summary, '')) LIKE ? OR "
-                "lower(data_path) LIKE ?"
+                f"lower(run_id) LIKE {ph} OR "
+                f"lower(COALESCE(name, '')) LIKE {ph} OR "
+                f"lower(directive) LIKE {ph} OR "
+                f"lower(COALESCE(summary, '')) LIKE {ph} OR "
+                f"lower(data_path) LIKE {ph}"
                 ")"
             )
             params.extend([like_val] * 5)
 
     if status and status.strip():
-        clauses.append("status = ?")
+        clauses.append(f"status = {ph}")
         params.append(status.strip())
 
     if approved_only:
         clauses.append("is_approved = 1")
 
+    if created_by and created_by.strip():
+        clauses.append(f"lower(COALESCE(created_by, '')) = lower({ph})")
+        params.append(created_by.strip())
+
     sql = (
-        "SELECT run_id, timestamp, directive, status, is_approved, data_path, name, summary, failure_reason "
+        "SELECT run_id, timestamp, directive, status, is_approved, data_path, name, summary, failure_reason, created_by "
         "FROM runs_index"
     )
     if clauses:
@@ -268,7 +438,9 @@ def search_runs(
             cursor = conn.execute(sql, params)
             for row in cursor.fetchall():
                 runs.append(_row_to_run_dict(row))
-    except sqlite3.OperationalError as e:
+    except Exception as e:
+        if not _is_db_error(e):
+            raise
         logger.error("Failed to search runs_index: %s", e)
     return runs
 
@@ -280,39 +452,47 @@ def list_runs(db_path: str) -> List[Dict[str, Any]]:
 
 def get_run_by_id(db_path: str, run_id: str) -> Optional[Dict[str, Any]]:
     """Retrieve a single run record by its ID, or None if not found."""
+    ph = _ph(is_postgres_target(db_path))
     try:
         with _db_connection(db_path) as conn:
             cursor = conn.execute(
-                "SELECT run_id, timestamp, directive, status, is_approved, data_path, name, summary, failure_reason "
-                "FROM runs_index WHERE run_id = ?",
-                (run_id,)
+                "SELECT run_id, timestamp, directive, status, is_approved, data_path, name, summary, failure_reason, created_by "
+                f"FROM runs_index WHERE run_id = {ph}",
+                (run_id,),
             )
             row = cursor.fetchone()
             if row is None:
                 return None
             return _row_to_run_dict(row)
-    except sqlite3.OperationalError as e:
+    except Exception as e:
+        if not _is_db_error(e):
+            raise
         logger.error("Failed to query run %s: %s", run_id, e)
         return None
 
 
 def delete_run(db_path: str, run_id: str) -> bool:
     """Delete a run from runs_index, clean up checkpoint rows, and reclaim SQLite space."""
+    is_pg = is_postgres_target(db_path)
+    ph = _ph(is_pg)
     deleted_any_checkpoints = False
+    tables = (
+        ("checkpoints", "checkpoint_blobs", "checkpoint_writes")
+        if is_pg
+        else ("checkpoints", "writes")
+    )
     with _db_connection(db_path) as conn:
-        cursor = conn.execute("DELETE FROM runs_index WHERE run_id = ?", (run_id,))
+        cursor = conn.execute(f"DELETE FROM runs_index WHERE run_id = {ph}", (run_id,))
         deleted = (cursor.rowcount or 0) > 0
-        for table in ("checkpoints", "writes"):
-            try:
-                res = conn.execute(f"DELETE FROM {table} WHERE thread_id = ?", (run_id,))
+        for table in tables:
+            if _table_exists(conn, table, is_pg):
+                res = conn.execute(f"DELETE FROM {table} WHERE thread_id = {ph}", (run_id,))
                 if (res.rowcount or 0) > 0:
                     deleted_any_checkpoints = True
-            except sqlite3.OperationalError:
-                pass
-    if deleted or deleted_any_checkpoints:
+    if (deleted or deleted_any_checkpoints) and not is_pg:
         _reclaim_sqlite_space(db_path, allow_full_vacuum=True)
-        if deleted:
-            logger.info("Deleted run %s from database index.", run_id)
+    if deleted:
+        logger.info("Deleted run %s from database index.", run_id)
     return deleted
 
 
@@ -321,32 +501,39 @@ def prune_intermediate_checkpoints(db_path: str, run_id: str) -> int:
     Prune intermediate LangGraph checkpoint/write rows for a completed run,
     keeping only the latest checkpoint needed for state hydration.
     """
-    if not os.path.exists(db_path):
+    is_pg = is_postgres_target(db_path)
+    if not is_pg and not os.path.exists(db_path):
         return 0
+    ph = _ph(is_pg)
     pruned = 0
+    writes_table = "checkpoint_writes" if is_pg else "writes"
+    order_col = "checkpoint_id" if is_pg else "rowid"
     try:
         with _db_connection(db_path) as conn:
+            if not _table_exists(conn, "checkpoints", is_pg):
+                return 0
             latest = conn.execute(
-                "SELECT checkpoint_id FROM checkpoints WHERE thread_id = ? ORDER BY rowid DESC LIMIT 1",
+                f"SELECT checkpoint_id FROM checkpoints WHERE thread_id = {ph} ORDER BY {order_col} DESC LIMIT 1",
                 (run_id,),
             ).fetchone()
             if not latest:
                 return 0
             keep_id = latest[0]
-            for table in ("checkpoints", "writes"):
-                try:
+            for table in ("checkpoints", writes_table):
+                if _table_exists(conn, table, is_pg):
                     res = conn.execute(
-                        f"DELETE FROM {table} WHERE thread_id = ? AND checkpoint_id != ?",
+                        f"DELETE FROM {table} WHERE thread_id = {ph} AND checkpoint_id != {ph}",
                         (run_id, keep_id),
                     )
                     pruned += res.rowcount or 0
-                except sqlite3.OperationalError:
-                    pass
-    except sqlite3.OperationalError:
+    except Exception as e:
+        if not _is_db_error(e):
+            raise
         return 0
 
     if pruned > 0:
-        _reclaim_sqlite_space(db_path, allow_full_vacuum=False)
+        if not is_pg:
+            _reclaim_sqlite_space(db_path, allow_full_vacuum=False)
         logger.info("Pruned %d intermediate checkpoint/write rows for run %s.", pruned, run_id)
     return pruned
 
@@ -354,27 +541,31 @@ def prune_intermediate_checkpoints(db_path: str, run_id: str) -> int:
 def prune_all_stale_checkpoints(db_path: str) -> int:
     """
     Remove orphaned checkpoints/writes whose thread_id is no longer in runs_index,
-    prune intermediate checkpoints for all terminal runs, and VACUUM freed space.
+    prune intermediate checkpoints for all terminal runs, and reclaim SQLite space.
     """
-    if not os.path.exists(db_path):
+    is_pg = is_postgres_target(db_path)
+    if not is_pg and not os.path.exists(db_path):
         return 0
+    ph = _ph(is_pg)
     total_deleted = 0
+    orphan_tables = (
+        ("checkpoints", "checkpoint_blobs", "checkpoint_writes")
+        if is_pg
+        else ("checkpoints", "writes")
+    )
+    writes_table = "checkpoint_writes" if is_pg else "writes"
+    order_col = "checkpoint_id" if is_pg else "rowid"
     try:
         with _db_connection(db_path) as conn:
-            has_cp = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='checkpoints'"
-            ).fetchone()
-            if not has_cp:
+            if not _table_exists(conn, "checkpoints", is_pg):
                 return 0
 
-            for table in ("checkpoints", "writes"):
-                try:
+            for table in orphan_tables:
+                if _table_exists(conn, table, is_pg):
                     res = conn.execute(
                         f"DELETE FROM {table} WHERE thread_id NOT IN (SELECT run_id FROM runs_index)"
                     )
                     total_deleted += res.rowcount or 0
-                except sqlite3.OperationalError:
-                    pass
 
             terminal_ids = [
                 row[0]
@@ -384,37 +575,37 @@ def prune_all_stale_checkpoints(db_path: str) -> int:
             ]
             for run_id in terminal_ids:
                 latest = conn.execute(
-                    "SELECT checkpoint_id FROM checkpoints WHERE thread_id = ? ORDER BY rowid DESC LIMIT 1",
+                    f"SELECT checkpoint_id FROM checkpoints WHERE thread_id = {ph} ORDER BY {order_col} DESC LIMIT 1",
                     (run_id,),
                 ).fetchone()
                 if not latest:
                     continue
                 keep_id = latest[0]
-                for table in ("checkpoints", "writes"):
-                    try:
+                for table in ("checkpoints", writes_table):
+                    if _table_exists(conn, table, is_pg):
                         res = conn.execute(
-                            f"DELETE FROM {table} WHERE thread_id = ? AND checkpoint_id != ?",
+                            f"DELETE FROM {table} WHERE thread_id = {ph} AND checkpoint_id != {ph}",
                             (run_id, keep_id),
                         )
                         total_deleted += res.rowcount or 0
-                    except sqlite3.OperationalError:
-                        pass
-    except sqlite3.OperationalError as e:
+    except Exception as e:
+        if not _is_db_error(e):
+            raise
         logger.error("Failed to prune stale checkpoints: %s", e)
         return 0
 
     if total_deleted > 0:
-        _reclaim_sqlite_space(db_path, allow_full_vacuum=True)
-        logger.info("Pruned %d stale/intermediate checkpoint rows from %s.", total_deleted, db_path)
+        if not is_pg:
+            _reclaim_sqlite_space(db_path, allow_full_vacuum=True)
+        logger.info("Pruned %d stale/intermediate checkpoint rows from %s.", total_deleted, "postgresql" if is_pg else db_path)
     return total_deleted
 
 
 def sync_past_runs(db_path: str, output_dir: str) -> None:
-    """Synchronize past completed runs from the filesystem output directory into SQLite."""
+    """Synchronize past completed runs from a local output directory into runs_index."""
     if not os.path.isdir(output_dir):
         return
-        
-    # Get set of run_ids and lowercase names currently indexed
+
     indexed_runs = set()
     used_names = set()
     try:
@@ -425,28 +616,28 @@ def sync_past_runs(db_path: str, output_dir: str) -> None:
                 clean = _normalize_name(row[1])
                 if clean:
                     used_names.add(clean.lower())
-    except sqlite3.OperationalError:
-        # Table might not exist yet if init_db wasn't called
+    except Exception as e:
+        if not _is_db_error(e):
+            raise
         return
 
     logger.info("Starting synchronization of past runs from %s", output_dir)
     sync_count = 0
-    
+
     for entry in sorted(os.listdir(output_dir)):
         run_dir = os.path.join(output_dir, entry)
         if not os.path.isdir(run_dir):
             continue
-            
-        # Skip if already in the index database
+
         if entry in indexed_runs:
             continue
-            
+
         memory_path = os.path.join(run_dir, "run_memory.json")
         if os.path.exists(memory_path):
             try:
                 with open(memory_path, "r", encoding="utf-8") as f:
                     mem = json.load(f)
-                    
+
                 run_id = mem.get("thread_id", entry)
                 if run_id in indexed_runs:
                     continue
@@ -456,6 +647,7 @@ def sync_past_runs(db_path: str, output_dir: str) -> None:
                 data_path = mem.get("data_path", "")
                 name = _normalize_name(mem.get("name"))
                 summary = mem.get("summary")
+                created_by = _normalize_name(mem.get("created_by"))
 
                 if name and name.lower() in used_names:
                     logger.warning(
@@ -466,26 +658,24 @@ def sync_past_runs(db_path: str, output_dir: str) -> None:
                     name = None
                 elif name:
                     used_names.add(name.lower())
-                
-                # Check status: default to completed
-                status = "completed"
 
                 insert_run(
                     db_path=db_path,
                     run_id=run_id,
                     timestamp=timestamp,
                     directive=directive,
-                    status=status,
+                    status="completed",
                     is_approved=is_approved,
                     data_path=data_path,
                     name=name,
                     summary=summary,
+                    created_by=created_by,
                 )
                 indexed_runs.add(run_id)
                 sync_count += 1
             except Exception as e:
                 logger.error("Failed to synchronize run directory %s: %s", entry, e)
-                
+
     if sync_count > 0:
         logger.info("Successfully synchronized %d past runs to the database index.", sync_count)
 
@@ -502,6 +692,8 @@ def mark_interrupted_runs(db_path: str) -> int:
             if count > 0:
                 logger.warning("Marked %d interrupted run(s) as failed on startup.", count)
             return count
-    except sqlite3.OperationalError as e:
+    except Exception as e:
+        if not _is_db_error(e):
+            raise
         logger.error("Failed to reconcile interrupted runs: %s", e)
         return 0

@@ -13,7 +13,6 @@ Supports one active run at a time (single-session design).
 
 import ast
 import asyncio
-import hmac
 import inspect
 import json
 import logging
@@ -43,6 +42,11 @@ from src.web.finalize import (
     build_fallback_summary,
     split_report_sections,
 )
+from src.web.auth import (
+    extract_iap_user_email,
+    get_iap_admin_emails,
+    is_admin_authorized,
+)
 from src.web.db import (
     init_db,
     insert_run,
@@ -57,6 +61,7 @@ from src.web.db import (
     get_run_by_id,
     sync_past_runs,
     mark_interrupted_runs,
+    close_db_pools,
 )
 from langchain_core.callbacks import BaseCallbackHandler
 
@@ -294,7 +299,16 @@ _DEFAULT_DATA_DIR = os.path.abspath(os.path.join(PROJECT_ROOT, "data"))
 _INITIAL_DATA_DIR = os.path.abspath(os.environ.get("EEG_DATA_DIR") or _DEFAULT_DATA_DIR)
 DATA_DIR = _INITIAL_DATA_DIR
 OUTPUT_DIR = os.path.join(PROJECT_ROOT, "output")
-DB_PATH = os.path.join(PROJECT_ROOT, "logs", "checkpoints.sqlite")
+_INITIAL_DB_PATH = os.path.join(PROJECT_ROOT, "logs", "checkpoints.sqlite")
+DB_PATH = _INITIAL_DB_PATH
+
+
+def _get_db_target() -> str:
+    """Return active DB target (honoring test-patched DB_PATH, else DATABASE_URL, else SQLite)."""
+    if DB_PATH != _INITIAL_DB_PATH:
+        return DB_PATH
+    env_db = os.environ.get("DATABASE_URL", "").strip()
+    return env_db if env_db else DB_PATH
 
 
 def _get_data_dir() -> str:
@@ -307,13 +321,15 @@ def _get_data_dir() -> str:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Initialize database schema, synchronize past runs, and reconcile interrupted runs on startup
-    init_db(DB_PATH)
-    sync_past_runs(DB_PATH, OUTPUT_DIR)
-    mark_interrupted_runs(DB_PATH)
+    db_target = _get_db_target()
+    init_db(db_target)
+    sync_past_runs(db_target, OUTPUT_DIR)
+    mark_interrupted_runs(db_target)
     try:
         yield
     finally:
         close_default_checkpointer()
+        close_db_pools()
 
 app = FastAPI(
     title="EEG-ADK Web Bridge",
@@ -417,6 +433,7 @@ class CreateRunResponse(BaseModel):
     container_data_path: str
     is_bids: bool
     name: Optional[str] = None
+    created_by: Optional[str] = None
 
 
 class UpdateRunRequest(BaseModel):
@@ -533,7 +550,7 @@ def _resolve_safe_run_dir(resolved_id: str) -> str:
 
 def _load_reference_memory(ref_run_id: str) -> Optional[dict]:
     """Load run_memory.json for a previous run (accepts run_id or run name), or None if not found."""
-    resolved_id = resolve_run_id(DB_PATH, ref_run_id) or ref_run_id
+    resolved_id = resolve_run_id(_get_db_target(), ref_run_id) or ref_run_id
     output_root = os.path.realpath(os.path.abspath(OUTPUT_DIR))
     ref_dir = os.path.realpath(os.path.abspath(os.path.join(output_root, resolved_id)))
     if os.path.commonpath([output_root, ref_dir]) != output_root or ref_dir == output_root:
@@ -638,10 +655,26 @@ async def browse_data():
 
 
 @app.get("/api/config/auth")
-async def get_auth_config():
-    """Return lightweight auth configuration flags for the UI."""
+async def get_auth_config(
+    x_goog_authenticated_user_email: Optional[str] = Header(
+        None, alias="X-Goog-Authenticated-User-Email"
+    ),
+):
+    """Return lightweight auth configuration flags and current IAP identity for the UI."""
     admin_key = os.environ.get("ADMIN_API_KEY", "").strip()
-    return JSONResponse(content={"delete_requires_admin_key": bool(admin_key)})
+    iap_admins = get_iap_admin_emails()
+    current_user_email = extract_iap_user_email(x_goog_authenticated_user_email)
+    is_admin = (not admin_key and not iap_admins) or (
+        bool(current_user_email) and current_user_email in iap_admins
+    )
+    return JSONResponse(
+        content={
+            "delete_requires_admin_key": bool(admin_key),
+            "iap_admin_enabled": bool(iap_admins),
+            "current_user_email": current_user_email,
+            "is_admin": is_admin,
+        }
+    )
 
 
 @app.get("/api/runs")
@@ -649,13 +682,20 @@ async def list_runs(
     q: Optional[str] = Query(None, description="Search query across run name, id, directive, summary, and data path"),
     status: Optional[str] = Query(None, description="Optional run status filter"),
     approved_only: bool = Query(False, description="Only return critic-approved runs"),
+    created_by: Optional[str] = Query(None, description="Filter runs by creator email (IAP identity)"),
 ):
-    """List and search past completed and active runs from the SQLite database."""
-    if q is None and status is None and not approved_only:
-        runs = await asyncio.to_thread(list_runs_db, DB_PATH)
+    """List and search past completed and active runs from the database."""
+    db_target = _get_db_target()
+    if q is None and status is None and not approved_only and created_by is None:
+        runs = await asyncio.to_thread(list_runs_db, db_target)
     else:
         runs = await asyncio.to_thread(
-            search_runs, DB_PATH, q=q, status=status, approved_only=approved_only
+            search_runs,
+            db_target,
+            q=q,
+            status=status,
+            approved_only=approved_only,
+            created_by=created_by,
         )
     return JSONResponse(content={"runs": runs})
 
@@ -716,7 +756,8 @@ async def _close_run_websockets(run: dict, code: int = 1000) -> None:
 async def _cancel_active_run(run_id: str, reason: str = "Run cancelled by user.") -> Optional[str]:
     """Cancel the active run (accepts run_id or run name), notify observers, and clear lock."""
     global active_run
-    resolved_id = resolve_run_id(DB_PATH, run_id) or run_id
+    db_target = _get_db_target()
+    resolved_id = resolve_run_id(db_target, run_id) or run_id
     if not active_run or active_run["run_id"] != resolved_id:
         return None
 
@@ -734,7 +775,7 @@ async def _cancel_active_run(run_id: str, reason: str = "Run cancelled by user."
     if run.get("task"):
         run["task"].cancel()
     active_run = None
-    update_run_status(DB_PATH, resolved_id, RunPhase.FAILED.value, failure_reason="cancelled")
+    update_run_status(db_target, resolved_id, RunPhase.FAILED.value, failure_reason="cancelled")
     try:
         asyncio.get_running_loop().create_task(asyncio.to_thread(_cleanup_sandbox_kernel, True))
     except RuntimeError:
@@ -754,6 +795,7 @@ async def run_execution_loop(run_id: str):
         return
 
     entered_phase_3 = False
+    db_target = _get_db_target()
 
     async def broadcast_event(event: dict):
         if not active_run or active_run["run_id"] != run_id:
@@ -779,7 +821,7 @@ async def run_execution_loop(run_id: str):
         except Exception as e:
             logger.error("Metadata extraction failed for run %s: %s", run_id, e)
             update_run_status(
-                DB_PATH,
+                db_target,
                 run_id,
                 RunPhase.FAILED.value,
                 failure_reason=f"error: {str(e)}",
@@ -796,7 +838,7 @@ async def run_execution_loop(run_id: str):
 
         # Build the graph
         logger.info("Building workflow for run %s in background...", run_id)
-        graph_app = build_workflow(db_path=DB_PATH)
+        graph_app = build_workflow(db_path=db_target)
         loop = asyncio.get_running_loop()
         cb = AgentProgressCallbackHandler(run_id, loop, broadcast_event)
         config = {
@@ -818,7 +860,7 @@ async def run_execution_loop(run_id: str):
                     }
                 )
             run["phase"] = RunPhase.PLANNING
-            update_run_status(DB_PATH, run_id, RunPhase.PLANNING.value)
+            update_run_status(db_target, run_id, RunPhase.PLANNING.value)
 
             # Run the graph until it hits the interrupt_before=["approval_gate"]
             # First run: start from initial_state. Subsequent runs (loops): resume execution by passing None
@@ -836,7 +878,7 @@ async def run_execution_loop(run_id: str):
 
             # --- Phase 2: HITL — wait for user decision ---
             run["phase"] = RunPhase.AWAITING_HITL
-            update_run_status(DB_PATH, run_id, RunPhase.AWAITING_HITL.value)
+            update_run_status(db_target, run_id, RunPhase.AWAITING_HITL.value)
             await broadcast_event({"type": "hitl_required", "plan": plan_text})
 
             # Wait for the HITL event to be set (triggered from WS client or REST call)
@@ -854,7 +896,7 @@ async def run_execution_loop(run_id: str):
                 logger.info("Run %s: HITL cancelled by client.", run_id)
                 run["phase"] = RunPhase.FAILED
                 run["cancelled"] = True
-                update_run_status(DB_PATH, run_id, RunPhase.FAILED.value, failure_reason="cancelled")
+                update_run_status(db_target, run_id, RunPhase.FAILED.value, failure_reason="cancelled")
                 await broadcast_event(
                     {"type": "cancelled", "thread_id": run_id, "message": "Run cancelled."}
                 )
@@ -864,7 +906,7 @@ async def run_execution_loop(run_id: str):
                 run["phase"] = RunPhase.FAILED
                 run["plan_rejected"] = True
                 update_run_status(
-                    DB_PATH,
+                    db_target,
                     run_id,
                     RunPhase.FAILED.value,
                     is_approved=False,
@@ -890,7 +932,7 @@ async def run_execution_loop(run_id: str):
                         "planner_feedback": feedback,
                     },
                 )
-                update_run_status(DB_PATH, run_id, RunPhase.PLANNING.value)
+                update_run_status(db_target, run_id, RunPhase.PLANNING.value)
                 await broadcast_event(
                     {
                         "type": "status",
@@ -908,7 +950,7 @@ async def run_execution_loop(run_id: str):
                         "planner_feedback": "",
                     },
                 )
-                update_run_status(DB_PATH, run_id, RunPhase.EXECUTING.value)
+                update_run_status(db_target, run_id, RunPhase.EXECUTING.value)
                 break
 
         # Ensure the per-run sandbox output directory exists and kernel is fresh before Phase 3 execution
@@ -925,7 +967,7 @@ async def run_execution_loop(run_id: str):
             }
         )
         run["phase"] = RunPhase.EXECUTING
-        update_run_status(DB_PATH, run_id, RunPhase.EXECUTING.value)
+        update_run_status(db_target, run_id, RunPhase.EXECUTING.value)
 
         phase2_queue: asyncio.Queue = asyncio.Queue()
         phase2_done = object()
@@ -957,7 +999,7 @@ async def run_execution_loop(run_id: str):
             if node_name == "executor":
                 if not cb.saw_chain_events:
                     run["phase"] = RunPhase.EXECUTING
-                update_run_status(DB_PATH, run_id, RunPhase.EXECUTING.value)
+                update_run_status(db_target, run_id, RunPhase.EXECUTING.value)
                 code_blocks = node_data.get("executed_code_blocks", [])
                 plots = node_data.get("generated_plots", [])
 
@@ -996,7 +1038,7 @@ async def run_execution_loop(run_id: str):
                 is_approved = node_data.get("is_approved", False)
                 if not cb.saw_chain_events:
                     run["phase"] = RunPhase.REVIEWING
-                update_run_status(DB_PATH, run_id, RunPhase.REVIEWING.value, is_approved=is_approved)
+                update_run_status(db_target, run_id, RunPhase.REVIEWING.value, is_approved=is_approved)
 
                 await broadcast_event(
                     {
@@ -1045,7 +1087,7 @@ async def run_execution_loop(run_id: str):
 
         # --- Phase 4: Finalize ---
         run["phase"] = RunPhase.COMPLETED
-        update_run_status(DB_PATH, run_id, RunPhase.COMPLETED.value)
+        update_run_status(db_target, run_id, RunPhase.COMPLETED.value)
         await broadcast_event(
             {
                 "type": "status",
@@ -1063,11 +1105,11 @@ async def run_execution_loop(run_id: str):
             OUTPUT_DIR,
             run.get("name"),
         )
-        await asyncio.to_thread(prune_intermediate_checkpoints, DB_PATH, run_id)
-        update_run_status(DB_PATH, run_id, RunPhase.COMPLETED.value, is_approved=result.get("is_approved"))
+        await asyncio.to_thread(prune_intermediate_checkpoints, db_target, run_id)
+        update_run_status(db_target, run_id, RunPhase.COMPLETED.value, is_approved=result.get("is_approved"))
 
         if result.get("summary"):
-            update_run_summary(DB_PATH, run_id, result["summary"])
+            update_run_summary(db_target, run_id, result["summary"])
 
         await broadcast_event(
             {
@@ -1086,7 +1128,7 @@ async def run_execution_loop(run_id: str):
 
     except asyncio.CancelledError:
         logger.warning("Run %s background task was cancelled.", run_id)
-        update_run_status(DB_PATH, run_id, RunPhase.FAILED.value, failure_reason="cancelled")
+        update_run_status(db_target, run_id, RunPhase.FAILED.value, failure_reason="cancelled")
         if not run.get("cancelled"):
             try:
                 await broadcast_event(
@@ -1098,7 +1140,7 @@ async def run_execution_loop(run_id: str):
         logger.error("Run %s failed: %s", run_id, e, exc_info=True)
         run["error"] = str(e)
         update_run_status(
-            DB_PATH,
+            db_target,
             run_id,
             RunPhase.FAILED.value,
             failure_reason=f"error: {str(e)}",
@@ -1123,7 +1165,12 @@ async def run_execution_loop(run_id: str):
 
 
 @app.post("/api/runs", response_model=CreateRunResponse)
-async def create_run(req: CreateRunRequest):
+async def create_run(
+    req: CreateRunRequest,
+    x_goog_authenticated_user_email: Optional[str] = Header(
+        None, alias="X-Goog-Authenticated-User-Email"
+    ),
+):
     """
     Create a new analysis run.
 
@@ -1132,6 +1179,8 @@ async def create_run(req: CreateRunRequest):
     Returns 409 if a run is already active.
     """
     global active_run
+    db_target = _get_db_target()
+    created_by = extract_iap_user_email(x_goog_authenticated_user_email)
 
     async with _active_run_lock:
         if active_run is not None:
@@ -1158,7 +1207,7 @@ async def create_run(req: CreateRunRequest):
 
         # Validate optional run name uniqueness
         clean_name = req.name.strip() if isinstance(req.name, str) and req.name.strip() else None
-        if clean_name and resolve_run_id(DB_PATH, clean_name):
+        if clean_name and resolve_run_id(db_target, clean_name):
             raise HTTPException(
                 status_code=409,
                 detail=f"Run name '{clean_name}' is already in use.",
@@ -1202,6 +1251,7 @@ async def create_run(req: CreateRunRequest):
         active_run = {
             "run_id": thread_id,
             "name": clean_name,
+            "created_by": created_by,
             "directive": req.directive,
             "data_path": data_path,
             "container_data_path": container_data_path,
@@ -1224,9 +1274,9 @@ async def create_run(req: CreateRunRequest):
             "error": None,
         }
 
-        # Insert into SQLite database index
+        # Insert into database index
         insert_run(
-            db_path=DB_PATH,
+            db_path=db_target,
             run_id=thread_id,
             timestamp=datetime.now().isoformat(),
             directive=req.directive,
@@ -1234,6 +1284,7 @@ async def create_run(req: CreateRunRequest):
             is_approved=None,
             data_path=container_data_path,
             name=clean_name,
+            created_by=created_by,
         )
 
         # Spawn background task
@@ -1248,20 +1299,22 @@ async def create_run(req: CreateRunRequest):
             container_data_path=container_data_path,
             is_bids=is_bids,
             name=clean_name,
+            created_by=created_by,
         )
 
 
 @app.patch("/api/runs/{run_id}")
 async def rename_run(run_id: str, req: UpdateRunRequest):
     """Assign or update a human-readable name for a run."""
-    resolved_id = await asyncio.to_thread(resolve_run_id, DB_PATH, run_id) or run_id
-    run_record = await asyncio.to_thread(get_run_by_id, DB_PATH, resolved_id)
+    db_target = _get_db_target()
+    resolved_id = await asyncio.to_thread(resolve_run_id, db_target, run_id) or run_id
+    run_record = await asyncio.to_thread(get_run_by_id, db_target, resolved_id)
     if not run_record and not (active_run and active_run["run_id"] == resolved_id):
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
 
     clean_name = req.name.strip() if isinstance(req.name, str) and req.name.strip() else None
     try:
-        updated = await asyncio.to_thread(update_run_name, DB_PATH, resolved_id, clean_name)
+        updated = await asyncio.to_thread(update_run_name, db_target, resolved_id, clean_name)
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
 
@@ -1275,9 +1328,9 @@ async def rename_run(run_id: str, req: UpdateRunRequest):
     return JSONResponse(content={"run_id": resolved_id, "name": clean_name})
 
 
-def _hydrate_non_active_run_state(resolved_id: str, run_dir: str) -> Optional[dict]:
+def _hydrate_non_active_run_state(db_target: str, resolved_id: str, run_dir: str) -> Optional[dict]:
     """Hydrate state payload for a completed or failed run synchronously (run in worker thread)."""
-    run_record = get_run_by_id(DB_PATH, resolved_id)
+    run_record = get_run_by_id(db_target, resolved_id)
 
     memory_path = os.path.join(run_dir, "run_memory.json")
     if os.path.exists(memory_path):
@@ -1288,7 +1341,7 @@ def _hydrate_non_active_run_state(resolved_id: str, run_dir: str) -> Optional[di
 
         state_values = {}
         try:
-            graph_app = build_workflow(db_path=DB_PATH)
+            graph_app = build_workflow(db_path=db_target)
             config = {"configurable": {"thread_id": resolved_id}}
             state = graph_app.get_state(config)
             if state and state.values:
@@ -1371,6 +1424,7 @@ def _hydrate_non_active_run_state(resolved_id: str, run_dir: str) -> Optional[di
         return {
             "run_id": resolved_id,
             "name": run_name,
+            "created_by": (run_record or {}).get("created_by") or memory.get("created_by"),
             "summary": run_summary,
             "phase": RunPhase.COMPLETED,
             "memory": memory,
@@ -1380,7 +1434,7 @@ def _hydrate_non_active_run_state(resolved_id: str, run_dir: str) -> Optional[di
     if run_record:
         state_values: dict[str, Any] = {}
         try:
-            graph_app = build_workflow(db_path=DB_PATH)
+            graph_app = build_workflow(db_path=db_target)
             config = {"configurable": {"thread_id": resolved_id}}
             state = graph_app.get_state(config)
             if state and state.values:
@@ -1431,6 +1485,7 @@ def _hydrate_non_active_run_state(resolved_id: str, run_dir: str) -> Optional[di
         return {
             "run_id": resolved_id,
             "name": run_record.get("name"),
+            "created_by": run_record.get("created_by"),
             "summary": run_summary,
             "phase": "failed",
             "state": state_values,
@@ -1447,13 +1502,15 @@ def _hydrate_non_active_run_state(resolved_id: str, run_dir: str) -> Optional[di
 @app.get("/api/runs/{run_id}/state")
 async def get_run_state(run_id: str):
     """Get the current state of a run (for reconnection after page refresh)."""
-    resolved_id = await asyncio.to_thread(resolve_run_id, DB_PATH, run_id) or run_id
+    db_target = _get_db_target()
+    resolved_id = await asyncio.to_thread(resolve_run_id, db_target, run_id) or run_id
 
     # Check active run first
     if active_run and active_run["run_id"] == resolved_id:
         result = {
             "run_id": resolved_id,
             "name": active_run.get("name"),
+            "created_by": active_run.get("created_by"),
             "summary": None,
             "phase": active_run["phase"],
         }
@@ -1472,7 +1529,7 @@ async def get_run_state(run_id: str):
         return JSONResponse(content=result)
 
     run_dir = _resolve_safe_run_dir(resolved_id)
-    payload = await asyncio.to_thread(_hydrate_non_active_run_state, resolved_id, run_dir)
+    payload = await asyncio.to_thread(_hydrate_non_active_run_state, db_target, resolved_id, run_dir)
     if payload is not None:
         return JSONResponse(content=payload)
 
@@ -1482,7 +1539,8 @@ async def get_run_state(run_id: str):
 @app.post("/api/runs/{run_id}/summary")
 async def regenerate_run_summary(run_id: str):
     """Generate or regenerate a short summary for a completed run."""
-    resolved_id = resolve_run_id(DB_PATH, run_id) or run_id
+    db_target = _get_db_target()
+    resolved_id = resolve_run_id(db_target, run_id) or run_id
     run_dir = _resolve_safe_run_dir(resolved_id)
     memory_path = os.path.join(run_dir, "run_memory.json")
     if not os.path.exists(memory_path):
@@ -1519,19 +1577,19 @@ async def regenerate_run_summary(run_id: str):
         code_count,
         plot_count,
     )
-    update_run_summary(DB_PATH, resolved_id, summary)
+    update_run_summary(db_target, resolved_id, summary)
     _update_run_memory_fields(resolved_id, {"summary": summary})
     return JSONResponse(content={"run_id": resolved_id, "summary": summary})
 
 
-def _read_report_sync(resolved_id: str, run_dir: str) -> Optional[dict]:
+def _read_report_sync(db_target: str, resolved_id: str, run_dir: str) -> Optional[dict]:
     """Read and split final_report.md on a worker thread."""
     report_path = os.path.join(run_dir, "final_report.md")
     if not os.path.exists(report_path):
         return None
     with open(report_path, "r", encoding="utf-8") as f:
         content = f.read()
-    run_record = get_run_by_id(DB_PATH, resolved_id)
+    run_record = get_run_by_id(db_target, resolved_id)
     summary = run_record.get("summary") if run_record else None
     primary_report, audit_details = split_report_sections(content, summary=summary)
     return {
@@ -1544,9 +1602,10 @@ def _read_report_sync(resolved_id: str, run_dir: str) -> Optional[dict]:
 @app.get("/api/runs/{run_id}/report")
 async def get_run_report(run_id: str):
     """Return the final_report.md content split into primary report and audit details."""
-    resolved_id = await asyncio.to_thread(resolve_run_id, DB_PATH, run_id) or run_id
+    db_target = _get_db_target()
+    resolved_id = await asyncio.to_thread(resolve_run_id, db_target, run_id) or run_id
     run_dir = _resolve_safe_run_dir(resolved_id)
-    payload = await asyncio.to_thread(_read_report_sync, resolved_id, run_dir)
+    payload = await asyncio.to_thread(_read_report_sync, db_target, resolved_id, run_dir)
     if payload is None:
         raise HTTPException(status_code=404, detail="Report not found.")
     return JSONResponse(content=payload)
@@ -1573,7 +1632,7 @@ async def get_run_plot(run_id: str, filename: str):
             status_code=400,
             detail="Only image plot files (.png, .jpg, .jpeg, .webp) can be served from this endpoint.",
         )
-    resolved_id = resolve_run_id(DB_PATH, run_id) or run_id
+    resolved_id = resolve_run_id(_get_db_target(), run_id) or run_id
     run_dir = _resolve_safe_run_dir(resolved_id)
     filepath = os.path.realpath(os.path.abspath(os.path.join(run_dir, filename)))
     if os.path.commonpath([run_dir, filepath]) != run_dir or filepath == run_dir:
@@ -1617,7 +1676,7 @@ def _accept_hitl_decision(run: dict, decision: Any, feedback: Any) -> tuple[bool
 @app.post("/api/runs/{run_id}/hitl")
 async def submit_hitl_decision(run_id: str, req: HitlDecisionRequest):
     """Submit an HITL plan approval, revision feedback, or rejection over REST."""
-    resolved_id = resolve_run_id(DB_PATH, run_id) or run_id
+    resolved_id = resolve_run_id(_get_db_target(), run_id) or run_id
     if not active_run or active_run["run_id"] != resolved_id:
         raise HTTPException(status_code=404, detail="Run not found or not active.")
     ok, status_code, detail = _accept_hitl_decision(active_run, req.decision, req.feedback)
@@ -1642,28 +1701,32 @@ async def cancel_run(run_id: str):
 async def delete_run(
     run_id: str,
     x_admin_key: Optional[str] = Header(None, alias="X-Admin-Key"),
+    x_goog_authenticated_user_email: Optional[str] = Header(
+        None, alias="X-Goog-Authenticated-User-Email"
+    ),
 ):
     """Permanently delete a past run (database entry, checkpoints, and output artifacts)."""
-    resolved_id = resolve_run_id(DB_PATH, run_id) or run_id
+    db_target = _get_db_target()
+    resolved_id = resolve_run_id(db_target, run_id) or run_id
     if active_run and active_run["run_id"] == resolved_id:
         raise HTTPException(
             status_code=409,
             detail="Cannot delete an active run. Cancel it first.",
         )
 
-    admin_key = os.environ.get("ADMIN_API_KEY", "").strip()
-    if admin_key:
-        if not x_admin_key or not hmac.compare_digest(x_admin_key, admin_key):
-            raise HTTPException(status_code=403, detail="Admin key required to delete runs.")
+    iap_email = extract_iap_user_email(x_goog_authenticated_user_email)
+    allowed, reason = is_admin_authorized(iap_email, x_admin_key)
+    if not allowed:
+        raise HTTPException(status_code=403, detail=reason)
 
     target_dir = _resolve_safe_run_dir(resolved_id)
 
-    run_record = get_run_by_id(DB_PATH, resolved_id)
+    run_record = get_run_by_id(db_target, resolved_id)
     dir_exists = os.path.isdir(target_dir)
     if not run_record and not dir_exists:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
 
-    await asyncio.to_thread(delete_run_db, DB_PATH, resolved_id)
+    await asyncio.to_thread(delete_run_db, db_target, resolved_id)
     if dir_exists:
         await asyncio.to_thread(shutil.rmtree, target_dir)
 
@@ -1686,7 +1749,7 @@ async def stream_run(websocket: WebSocket, run_id: str, last_seq: int = Query(0,
     """
     await websocket.accept()
 
-    resolved_id = resolve_run_id(DB_PATH, run_id) or run_id
+    resolved_id = resolve_run_id(_get_db_target(), run_id) or run_id
 
     # Validate that this run exists and is the active run
     if not active_run or active_run["run_id"] != resolved_id:

@@ -79,8 +79,8 @@ Embedded ChromaDB (`chroma_data/`, ~419 MB) and the parent-child KV docstore run
 Upstream [`dharmatarha/eeg_agent`](https://github.com/dharmatarha/eeg_agent) already implements `KG_AUTH_TOKEN` non-root sandboxes, per-run kernel interrupt/delete, `asyncio.Lock` active-run serialization, cooperative cancellation, `SANDBOX_PROBE_ON_PLAN`, `CHROMA_DATA_DIR`, same-origin `NEXT_PUBLIC_API_URL=/`, `?last_seq=<n>` WS resume, `POST /api/runs/{run_id}/hitl`, and `commonpath` path confinement.
 
 Key GCP-native modules planned for implementation in this repository:
-- [ ] Cloud SQL PostgreSQL persistence adapter (`DATABASE_URL` + `created_by` IAP attribution + `langgraph-checkpoint-postgres`)
-- [ ] `GCS_OUTPUT_BUCKET` artifact & streaming `plot_*.png` adapter
+- [x] Cloud SQL PostgreSQL persistence adapter (`DATABASE_URL` + `created_by` IAP attribution + `langgraph-checkpoint-postgres`, plus `RunArtifactStore` interface in `src/web/storage.py`)
+- [ ] `GCS_OUTPUT_BUCKET` full finalization & streaming `plot_*.png` adapter (`src/web/finalize.py`, `src/web/server.py`)
 - [ ] Direct GCS List Objects `/api/data/browse` + `POST /api/data/upload-urls` (V4 Signed URL / Resumable / BIDS batch uploads + UI)
 - [ ] Compute Engine VM lifecycle orchestrator (`STOPPING` wait, `instances.start`, `:8890` health/stage-in/lease/stage-out)
 - [ ] VM Host Control Daemon (`:8890` systemd service + Zip-Slip archive guard + lease-aware `poweroff` watchdog)

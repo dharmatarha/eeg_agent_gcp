@@ -5,34 +5,66 @@ from src.agents.planner import get_planner_agent
 from src.agents.executor import get_executor_agent
 from src.agents.critic import get_critic_agent
 from src.utils.llm_output import normalize_llm_text, parse_critic_verdict
+from src.web.db import is_postgres_target
 import json
 import logging
 import os
 import sqlite3
 import threading
+from typing import Any
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 logger = logging.getLogger("eeg_agent.workflow")
 
 _CHECKPOINTER_LOCK = threading.Lock()
-_DEFAULT_CHECKPOINTER_CACHE: dict[str, tuple[sqlite3.Connection, SqliteSaver]] = {}
+_DEFAULT_CHECKPOINTER_CACHE: dict[str, tuple[Any, Any]] = {}
 
 
-def get_default_checkpointer(db_path: str | None = None) -> SqliteSaver:
-    """Return a cached, thread-safe SqliteSaver and connection for `db_path`."""
+def get_default_checkpointer(db_path: str | None = None):
+    """Return a cached, thread-safe PostgresSaver (DATABASE_URL) or SqliteSaver."""
     if db_path is None:
-        project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-        logs_dir = os.path.join(project_root, "logs")
-        os.makedirs(logs_dir, exist_ok=True)
-        db_path = os.path.join(logs_dir, "checkpoints.sqlite")
-    else:
+        from src import config as app_config
+
+        env_db = os.environ.get("DATABASE_URL", "").strip() if not app_config.is_testing else ""
+        if env_db and is_postgres_target(env_db):
+            db_path = env_db
+        else:
+            project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+            logs_dir = os.path.join(project_root, "logs")
+            os.makedirs(logs_dir, exist_ok=True)
+            db_path = os.path.join(logs_dir, "checkpoints.sqlite")
+    elif not is_postgres_target(db_path):
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
 
-    norm_path = os.path.abspath(db_path)
+    is_pg = is_postgres_target(db_path)
+    norm_path = db_path.strip() if is_pg else os.path.abspath(db_path)
+
     with _CHECKPOINTER_LOCK:
         cached = _DEFAULT_CHECKPOINTER_CACHE.get(norm_path)
         if cached is not None:
             return cached[1]
+
+        if is_pg:
+            from psycopg.rows import dict_row
+            from psycopg_pool import ConnectionPool
+            from langgraph.checkpoint.postgres import PostgresSaver
+
+            pool = ConnectionPool(
+                conninfo=norm_path,
+                min_size=1,
+                max_size=4,
+                kwargs={
+                    "autocommit": True,
+                    "prepare_threshold": 0,
+                    "row_factory": dict_row,
+                },
+                check=ConnectionPool.check_connection,
+                open=True,
+            )
+            saver = PostgresSaver(pool)
+            saver.setup()
+            _DEFAULT_CHECKPOINTER_CACHE[norm_path] = (pool, saver)
+            return saver
 
         conn = sqlite3.connect(norm_path, check_same_thread=False)
         try:
@@ -46,10 +78,10 @@ def get_default_checkpointer(db_path: str | None = None) -> SqliteSaver:
 
 
 def close_default_checkpointer(db_path: str | None = None) -> None:
-    """Close and evict cached SqliteSaver connection(s)."""
+    """Close and evict cached checkpointer connection(s) / connection pool(s)."""
     with _CHECKPOINTER_LOCK:
         if db_path is not None:
-            norm_path = os.path.abspath(db_path)
+            norm_path = db_path.strip() if is_postgres_target(db_path) else os.path.abspath(db_path)
             entry = _DEFAULT_CHECKPOINTER_CACHE.pop(norm_path, None)
             if entry is not None:
                 try:
@@ -58,9 +90,9 @@ def close_default_checkpointer(db_path: str | None = None) -> None:
                     pass
             return
 
-        for conn, _ in list(_DEFAULT_CHECKPOINTER_CACHE.values()):
+        for resource, _ in list(_DEFAULT_CHECKPOINTER_CACHE.values()):
             try:
-                conn.close()
+                resource.close()
             except Exception:
                 pass
         _DEFAULT_CHECKPOINTER_CACHE.clear()

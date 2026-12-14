@@ -414,3 +414,132 @@ def test_sync_past_runs_handles_duplicate_names_gracefully(temp_db_path, tmp_pat
     assert set(runs.keys()) == {"run_dup_1", "run_dup_2"}
     names = sorted(r["name"] or "" for r in runs.values())
     assert names == ["", "shared-name"]
+
+
+def test_created_by_persistence_and_migration(temp_db_path):
+    """Verify created_by is migrated onto legacy DBs, stored, and searchable."""
+    conn = sqlite3.connect(temp_db_path)
+    conn.execute(
+        """
+        CREATE TABLE runs_index (
+            run_id TEXT PRIMARY KEY,
+            timestamp TEXT NOT NULL,
+            directive TEXT NOT NULL,
+            status TEXT NOT NULL,
+            is_approved INTEGER,
+            data_path TEXT NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    init_db(temp_db_path)
+    insert_run(
+        db_path=temp_db_path,
+        run_id="run_alice",
+        timestamp="2026-12-14T15:00:00",
+        directive="Alice run",
+        status="completed",
+        is_approved=True,
+        data_path="/mnt/data/a.fif",
+        created_by="alice@lab.org",
+    )
+    insert_run(
+        db_path=temp_db_path,
+        run_id="run_bob",
+        timestamp="2026-12-14T15:05:00",
+        directive="Bob run",
+        status="completed",
+        is_approved=True,
+        data_path="/mnt/data/b.fif",
+        created_by="bob@lab.org",
+    )
+
+    alice_runs = search_runs(temp_db_path, created_by="ALICE@lab.org")
+    assert [r["run_id"] for r in alice_runs] == ["run_alice"]
+    assert get_run_by_id(temp_db_path, "run_bob")["created_by"] == "bob@lab.org"
+
+
+def test_postgres_adapter_queries_and_error_handling(monkeypatch):
+    """Exercise Postgres SQL paths (placeholders, ON CONFLICT, to_regclass, checkpoint_blobs) offline."""
+    from contextlib import contextmanager
+    import src.web.db as db_mod
+    from src.web.db import is_postgres_target, prune_intermediate_checkpoints
+
+    assert is_postgres_target("postgresql://user:pw@/eeg?host=/cloudsql/p:r:i") is True
+    assert is_postgres_target("postgres://127.0.0.1:5432/eeg") is True
+    assert is_postgres_target("/tmp/checkpoints.sqlite") is False
+
+    executed: list[tuple[str, object]] = []
+
+    class _FakeCursor:
+        def __init__(self, rows=None, rowcount=1):
+            self._rows = rows or []
+            self.rowcount = rowcount
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
+        def fetchall(self):
+            return list(self._rows)
+
+    class _FakePgConn:
+        def execute(self, sql, params=None):
+            executed.append((sql.strip(), params))
+            if "SELECT to_regclass" in sql:
+                return _FakeCursor([("checkpoints",)])
+            if "SELECT checkpoint_id FROM checkpoints" in sql:
+                return _FakeCursor([("cp_latest",)])
+            if "SELECT run_id, timestamp" in sql:
+                return _FakeCursor([(
+                    "run_pg_1", "2026-12-14T15:10:00", "ERP", "completed",
+                    1, "/mnt/data/a.fif", "pg-name", "summary", None, "alice@lab.org",
+                )])
+            return _FakeCursor([], rowcount=1)
+
+    @contextmanager
+    def _fake_conn_ctx(_db_path):
+        yield _FakePgConn()
+
+    monkeypatch.setattr(db_mod, "_db_connection", _fake_conn_ctx)
+    pg_dsn = "postgresql://eeg_app:pw@127.0.0.1:5432/eeg_agent"
+
+    init_db(pg_dsn)
+    assert any("ADD COLUMN IF NOT EXISTS created_by TEXT" in sql for sql, _ in executed)
+
+    executed.clear()
+    insert_run(
+        pg_dsn, "run_pg_1", "2026-12-14T15:10:00", "ERP", "completed", True,
+        "/mnt/data/a.fif", name="pg-name", created_by="alice@lab.org",
+    )
+    assert any("ON CONFLICT (run_id) DO UPDATE" in sql and "%s" in sql for sql, _ in executed)
+
+    rows = search_runs(pg_dsn, created_by="alice@lab.org")
+    assert len(rows) == 1
+    assert rows[0]["created_by"] == "alice@lab.org"
+
+    executed.clear()
+    pruned = prune_intermediate_checkpoints(pg_dsn, "run_pg_1")
+    assert pruned == 2
+    assert any("ORDER BY checkpoint_id DESC LIMIT 1" in sql for sql, _ in executed)
+    assert any("DELETE FROM checkpoint_writes" in sql for sql, _ in executed)
+
+    executed.clear()
+    assert delete_run(pg_dsn, "run_pg_1") is True
+    assert any("DELETE FROM checkpoint_blobs WHERE thread_id = %s" in sql for sql, _ in executed)
+
+    class UniqueViolation(Exception):
+        pass
+
+    class _ConflictConn:
+        def execute(self, sql, params=None):
+            raise UniqueViolation("duplicate key value violates unique constraint")
+
+    @contextmanager
+    def _conflict_ctx(_db_path):
+        yield _ConflictConn()
+
+    monkeypatch.setattr(db_mod, "_db_connection", _conflict_ctx)
+    with pytest.raises(ValueError, match="already exists"):
+        update_run_name(pg_dsn, "run_pg_1", "taken-name")
