@@ -247,7 +247,14 @@ def finalize_run(
         try:
             ref_filename = parse_plot_artifact_ref(img_item)
             if ref_filename is not None:
-                if store.exists(thread_id, ref_filename) and ref_filename not in seen_plot_files:
+                if not store.exists(thread_id, ref_filename):
+                    logger.warning(
+                        "Offloaded plot artifact %r missing from store for run %s; omitting from report.",
+                        ref_filename,
+                        thread_id,
+                    )
+                    continue
+                if ref_filename not in seen_plot_files:
                     plot_files.append(ref_filename)
                     seen_plot_files.add(ref_filename)
                 continue

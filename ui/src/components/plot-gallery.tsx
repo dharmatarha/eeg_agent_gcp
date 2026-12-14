@@ -53,28 +53,35 @@ export function PlotGallery({ base64, url, index }: PlotGalleryProps) {
           </span>
           <button
             type="button"
+            disabled={!src}
             onClick={() => setFullscreen(true)}
-            className="text-xs text-indigo-400 hover:text-indigo-300 transition-colors"
+            className="text-xs text-indigo-400 hover:text-indigo-300 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
           >
             🔍 Expand
           </button>
         </div>
-        <button
-          type="button"
-          onClick={() => setFullscreen(true)}
-          className="w-full cursor-zoom-in"
-        >
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src={src}
-            alt={`EEG Plot ${index + 1}`}
-            className="w-full h-auto"
-          />
-        </button>
+        {src ? (
+          <button
+            type="button"
+            onClick={() => setFullscreen(true)}
+            className="w-full cursor-zoom-in"
+          >
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={src}
+              alt={`EEG Plot ${index + 1}`}
+              className="w-full h-auto"
+            />
+          </button>
+        ) : (
+          <div className="py-12 px-4 text-center text-xs text-slate-500 italic">
+            Plot unavailable
+          </div>
+        )}
       </div>
 
       {/* Fullscreen lightbox */}
-      {fullscreen && (
+      {fullscreen && src && (
         <div
           className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center p-8"
           onClick={() => setFullscreen(false)}

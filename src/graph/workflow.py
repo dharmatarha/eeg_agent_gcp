@@ -10,8 +10,11 @@ from src.web.storage import (
     decode_base64_image,
     get_artifact_store,
     is_gcs_output_enabled,
+    is_plot_already_uploaded,
+    make_iteration_plot_filename,
     make_plot_artifact_ref,
     parse_plot_artifact_ref,
+    record_uploaded_plot,
 )
 import json
 import logging
@@ -378,13 +381,11 @@ def executor_node(state: AgentState, config=None):
                     offloaded_images.append(img_item)
                     continue
                 try:
-                    filename = (
-                        f"plot_{idx + 1}.png"
-                        if iteration == 1
-                        else f"plot_iter{iteration}_{idx + 1}.png"
-                    )
+                    filename = make_iteration_plot_filename(iteration, idx + 1)
                     img_bytes = decode_base64_image(str(img_item))
-                    store.write_bytes(thread_id, filename, img_bytes, content_type="image/png")
+                    if not is_plot_already_uploaded(thread_id, filename, img_bytes):
+                        store.write_bytes(thread_id, filename, img_bytes, content_type="image/png")
+                        record_uploaded_plot(thread_id, filename, img_bytes)
                     offloaded_images.append(make_plot_artifact_ref(filename))
                 except Exception as e:
                     logger.warning(

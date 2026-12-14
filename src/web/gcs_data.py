@@ -5,6 +5,8 @@ import os
 import posixpath
 from typing import Any, Optional
 
+from src.web.storage import get_default_gcs_client
+
 GCS_DATA_PREFIX_DEFAULT = "datasets"
 GCS_VISIBLE_EEG_EXTENSIONS = {".fif", ".set", ".edf", ".bdf", ".vhdr"}
 GCS_VISIBLE_ARCHIVE_EXTENSIONS = {".zip", ".tgz"}
@@ -31,6 +33,8 @@ def validate_upload_relative_path(rel_path: str) -> str:
         raise ValueError("Relative path must be a string.")
     if "\x00" in rel_path or "\\" in rel_path or rel_path.startswith("/"):
         raise ValueError(f"Disallowed relative path: {rel_path!r}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in rel_path):
+        raise ValueError(f"Disallowed control character in relative path: {rel_path!r}")
     clean = rel_path.strip()
     if not clean:
         raise ValueError("Relative path cannot be empty.")
@@ -38,12 +42,28 @@ def validate_upload_relative_path(rel_path: str) -> str:
         raise ValueError("Relative path exceeds maximum length (512).")
     parts = clean.split("/")
     for part in parts:
+        if part != part.strip():
+            raise ValueError(f"Disallowed leading/trailing whitespace in segment {part!r} of {rel_path!r}")
         if part in {"", ".", ".."} or part.startswith("."):
             raise ValueError(f"Disallowed path segment {part!r} in {rel_path!r}")
     normalized = posixpath.normpath(clean)
     if normalized in {"", ".", ".."} or normalized.startswith("../") or normalized.startswith("/"):
         raise ValueError(f"Disallowed normalized path: {rel_path!r}")
     return normalized
+
+
+def _validate_content_type(raw_ct: Any) -> str:
+    """Validate HTTP Content-Type header value against control-char/CRLF injection."""
+    if raw_ct is None:
+        return "application/octet-stream"
+    if not isinstance(raw_ct, str):
+        raise ValueError("Content-Type must be a string.")
+    cleaned = raw_ct.strip()
+    if not cleaned:
+        return "application/octet-stream"
+    if len(cleaned) > 255 or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(f"Invalid Content-Type header: {raw_ct!r}")
+    return cleaned
 
 
 def validate_dataset_prefix(dataset_prefix: Optional[str]) -> Optional[str]:
@@ -74,9 +94,7 @@ def list_gcs_data_tree(
     avoiding GCS FUSE metadata cache lag after browser uploads.
     """
     if client is None:
-        from google.cloud import storage
-
-        client = storage.Client()
+        client = get_default_gcs_client()
 
     clean_prefix = (prefix or "").strip().strip("/")
     list_prefix = f"{clean_prefix}/" if clean_prefix else ""
@@ -155,9 +173,13 @@ def list_gcs_data_tree(
 
 def _resolve_signing_kwargs(credentials: Any = None) -> dict[str, Any]:
     """
-    Resolve keyless IAM `signBlob` kwargs (`service_account_email` + `access_token`)
-    when running with Cloud Run / GCE / impersonated ADC credentials, falling back
-    to `{"credentials": credentials}` when signing key material is local.
+    Resolve GCS V4 URL signing kwargs.
+
+    When local private-key signing credentials are loaded (without an explicit
+    `GCS_SIGNING_SERVICE_ACCOUNT` override), pass `credentials` directly so URLs
+    are signed offline without an IAM `signBlob` RPC. Otherwise, use keyless IAM
+    `signBlob` via `(service_account_email, access_token)` for Cloud Run / GCE /
+    impersonated ADC credentials.
     """
     if credentials is None:
         import google.auth
@@ -166,15 +188,21 @@ def _resolve_signing_kwargs(credentials: Any = None) -> dict[str, Any]:
             scopes=["https://www.googleapis.com/auth/cloud-platform"]
         )
 
+    explicit_sa = os.environ.get("GCS_SIGNING_SERVICE_ACCOUNT", "").strip()
+    if (
+        not explicit_sa
+        and getattr(credentials, "signer", None) is not None
+        and getattr(credentials, "signer_email", None)
+    ):
+        return {"credentials": credentials}
+
     if not getattr(credentials, "valid", False) or not getattr(credentials, "token", None):
         if hasattr(credentials, "refresh"):
             from google.auth.transport.requests import Request
 
             credentials.refresh(Request())
 
-    sa_email = os.environ.get("GCS_SIGNING_SERVICE_ACCOUNT", "").strip() or getattr(
-        credentials, "service_account_email", None
-    )
+    sa_email = explicit_sa or getattr(credentials, "service_account_email", None)
     token = getattr(credentials, "token", None)
     if (
         isinstance(sa_email, str)
@@ -210,22 +238,14 @@ def generate_upload_urls(
     clean_dataset_prefix = validate_dataset_prefix(dataset_prefix)
     clean_prefix = (prefix or "").strip().strip("/")
 
-    if client is None:
-        from google.cloud import storage
-
-        client = storage.Client()
-
-    signing_kwargs = _resolve_signing_kwargs(credentials=credentials)
-    bucket = client.bucket(bucket_name)
-
     seen_dest_paths: set[str] = set()
-    uploads: list[dict[str, Any]] = []
+    validated_specs: list[tuple[str, str, bool, str]] = []
 
     for spec in files:
         rel = validate_upload_relative_path(spec.get("relative_path", ""))
         size_bytes = spec.get("size_bytes")
         if size_bytes is not None:
-            if not isinstance(size_bytes, int) or size_bytes < 0:
+            if not isinstance(size_bytes, int) or isinstance(size_bytes, bool) or size_bytes < 0:
                 raise ValueError(f"Invalid size_bytes for {rel}: {size_bytes!r}")
             if size_bytes > MAX_UPLOAD_FILE_BYTES:
                 raise ValueError(
@@ -246,11 +266,17 @@ def generate_upload_urls(
                 size_bytes is not None and size_bytes >= RESUMABLE_THRESHOLD_BYTES
             )
 
-        raw_ct = spec.get("content_type")
-        content_type = (
-            raw_ct.strip() if isinstance(raw_ct, str) and raw_ct.strip() else "application/octet-stream"
-        )
+        content_type = _validate_content_type(spec.get("content_type"))
+        validated_specs.append((dest_rel_path, object_name, use_resumable, content_type))
 
+    if client is None:
+        client = get_default_gcs_client()
+
+    signing_kwargs = _resolve_signing_kwargs(credentials=credentials)
+    bucket = client.bucket(bucket_name)
+
+    uploads: list[dict[str, Any]] = []
+    for dest_rel_path, object_name, use_resumable, content_type in validated_specs:
         blob = bucket.blob(object_name)
         signed_url = blob.generate_signed_url(
             version="v4",

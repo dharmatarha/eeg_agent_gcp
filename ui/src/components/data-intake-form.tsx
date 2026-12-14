@@ -83,6 +83,65 @@ async function collectDroppedEntryFiles(
   return [];
 }
 
+const SELECTABLE_EEG_EXTENSIONS = [
+  ".fif",
+  ".vhdr",
+  ".set",
+  ".edf",
+  ".bdf",
+];
+const SELECTABLE_ARCHIVE_EXTENSIONS = [".zip", ".tar.gz", ".tgz"];
+
+function isSelectableUploadFile(relPath: string): boolean {
+  const lower = relPath.toLowerCase();
+  return (
+    SELECTABLE_EEG_EXTENSIONS.some((ext) => lower.endsWith(ext)) ||
+    SELECTABLE_ARCHIVE_EXTENSIONS.some((ext) => lower.endsWith(ext))
+  );
+}
+
+function pickAutoSelectedPath(uploadedPaths: string[]): string | null {
+  if (uploadedPaths.length === 0) return null;
+  if (uploadedPaths.length === 1) {
+    const only = uploadedPaths[0];
+    if (isSelectableUploadFile(only)) return only;
+    const slashIdx = only.lastIndexOf("/");
+    return slashIdx > 0 ? only.slice(0, slashIdx) : null;
+  }
+
+  // If all files live inside a shared directory (e.g., BIDS dataset or prefixed folder),
+  // auto-select that common parent directory.
+  const dirPartsList = uploadedPaths.map((p) => {
+    const parts = p.split("/");
+    return parts.slice(0, -1);
+  });
+  let commonDirs = dirPartsList[0] ?? [];
+  for (const parts of dirPartsList.slice(1)) {
+    let matchLen = 0;
+    while (
+      matchLen < commonDirs.length &&
+      matchLen < parts.length &&
+      commonDirs[matchLen] === parts[matchLen]
+    ) {
+      matchLen += 1;
+    }
+    commonDirs = commonDirs.slice(0, matchLen);
+  }
+  if (commonDirs.length > 0) {
+    return commonDirs.join("/");
+  }
+
+  // Flat multi-file upload (e.g., BrainVision .vhdr + .vmrk + .eeg at root):
+  // prefer selectable primary EEG file over sidecars or archives.
+  const eegMatch = uploadedPaths.find((p) => {
+    const lower = p.toLowerCase();
+    return SELECTABLE_EEG_EXTENSIONS.some((ext) => lower.endsWith(ext));
+  });
+  if (eegMatch) return eegMatch;
+
+  return uploadedPaths.find((p) => isSelectableUploadFile(p)) ?? null;
+}
+
 // ---------------------------------------------------------------------------
 // File tree sub-component
 // ---------------------------------------------------------------------------
@@ -176,6 +235,7 @@ export function DataIntakeForm() {
   const [tree, setTree] = useState<FileTreeNode[]>([]);
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [gcsUploadEnabled, setGcsUploadEnabled] = useState(false);
 
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
@@ -205,9 +265,18 @@ export function DataIntakeForm() {
   }, [gcsUploadEnabled]);
 
   const refreshTree = useCallback(async () => {
-    const browseResult = await browseData();
-    setTree(browseResult.tree);
-    setGcsUploadEnabled(Boolean(browseResult.gcs_upload_enabled));
+    setRefreshing(true);
+    try {
+      const browseResult = await browseData();
+      setTree(browseResult.tree);
+      setGcsUploadEnabled(Boolean(browseResult.gcs_upload_enabled));
+    } catch (e) {
+      setError(
+        `Failed to refresh dataset list: ${e instanceof Error ? e.message : String(e)}`
+      );
+    } finally {
+      setRefreshing(false);
+    }
   }, []);
 
   // Fetch data tree and completed runs on mount
@@ -253,10 +322,9 @@ export function DataIntakeForm() {
           onProgress: setUploadProgress,
         });
         await refreshTree();
-        if (uploadedPaths.length > 0) {
-          const first = uploadedPaths[0];
-          const topSegment = first.includes("/") ? first.split("/")[0] : first;
-          setSelectedPath(topSegment);
+        const autoSelected = pickAutoSelectedPath(uploadedPaths);
+        if (autoSelected) {
+          setSelectedPath(autoSelected);
         }
       } catch (e) {
         setUploadError(
@@ -390,11 +458,12 @@ export function DataIntakeForm() {
           </label>
           <button
             type="button"
+            disabled={refreshing}
             onClick={() => void refreshTree()}
-            className="flex items-center gap-1 text-xs text-slate-400 hover:text-indigo-300 transition-colors cursor-pointer"
+            className="flex items-center gap-1 text-xs text-slate-400 hover:text-indigo-300 transition-colors disabled:opacity-50 cursor-pointer"
             title="Refresh dataset list"
           >
-            <RefreshCw className="w-3 h-3" />
+            <RefreshCw className={`w-3 h-3 ${refreshing ? "animate-spin" : ""}`} />
             Refresh
           </button>
         </div>
@@ -495,7 +564,16 @@ export function DataIntakeForm() {
                                   100
                               )
                             )
-                          : 0
+                          : uploadProgress.totalFiles > 0
+                            ? Math.min(
+                                100,
+                                Math.round(
+                                  (uploadProgress.completedFiles /
+                                    uploadProgress.totalFiles) *
+                                    100
+                                )
+                              )
+                            : 0
                       }%`,
                     }}
                   />

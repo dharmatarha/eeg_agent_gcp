@@ -275,12 +275,52 @@ function uploadBlobWithPut(
 }
 
 const RESUMABLE_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MiB (multiple of 256 KiB)
+const RESUMABLE_MAX_RETRIES = 2;
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseGcsRangeEnd(rangeHeader: string | null): number | null {
+  if (!rangeHeader) return null;
+  const match = /bytes=\d+-(\d+)/i.exec(rangeHeader);
+  if (!match) return null;
+  const end = Number(match[1]);
+  return Number.isFinite(end) ? end : null;
+}
+
+async function queryResumableUploadedOffset(
+  sessionUrl: string,
+  total: number
+): Promise<number | null> {
+  try {
+    const statusRes = await fetch(sessionUrl, {
+      method: "PUT",
+      headers: {
+        "Content-Range": `bytes */${total}`,
+      },
+    });
+    if (statusRes.ok) {
+      return total;
+    }
+    if (statusRes.status === 308) {
+      const rangeEnd = parseGcsRangeEnd(statusRes.headers.get("Range"));
+      return rangeEnd !== null ? rangeEnd + 1 : 0;
+    }
+  } catch {
+    // Ignore status probe failure; caller handles retry decision.
+  }
+  return null;
+}
 
 async function uploadBlobResumable(
   descriptor: SignedUploadDescriptor,
   file: File,
   onBytesDelta: (delta: number) => void
 ): Promise<void> {
+  const contentType =
+    descriptor.required_headers["Content-Type"] || "application/octet-stream";
+
   const initRes = await fetch(descriptor.upload_url, {
     method: "POST",
     headers: descriptor.required_headers,
@@ -302,9 +342,7 @@ async function uploadBlobResumable(
     const emptyRes = await fetch(sessionUrl, {
       method: "PUT",
       headers: {
-        "Content-Type":
-          descriptor.required_headers["Content-Type"] ||
-          "application/octet-stream",
+        "Content-Type": contentType,
         "Content-Range": "bytes */0",
       },
       body: file,
@@ -322,28 +360,70 @@ async function uploadBlobResumable(
     const end = Math.min(offset + RESUMABLE_CHUNK_BYTES, total);
     const chunk = file.slice(offset, end);
     const isFinalChunk = end === total;
-    const chunkRes = await fetch(sessionUrl, {
-      method: "PUT",
-      headers: {
-        "Content-Range": `bytes ${offset}-${end - 1}/${total}`,
-      },
-      body: chunk,
-    });
 
-    if (isFinalChunk) {
-      if (!chunkRes.ok) {
-        throw new Error(
-          `Resumable upload final chunk failed (${chunkRes.status}) for ${file.name}`
-        );
+    let attempt = 0;
+    let nextOffset = offset;
+    let done = false;
+
+    while (!done) {
+      let chunkRes: Response | null = null;
+      let fetchErr: unknown = null;
+      try {
+        chunkRes = await fetch(sessionUrl, {
+          method: "PUT",
+          headers: {
+            "Content-Type": contentType,
+            "Content-Range": `bytes ${offset}-${end - 1}/${total}`,
+          },
+          body: chunk,
+        });
+      } catch (err) {
+        fetchErr = err;
       }
-    } else if (chunkRes.status !== 308 && !chunkRes.ok) {
-      throw new Error(
-        `Resumable upload chunk failed (${chunkRes.status}) for ${file.name}`
-      );
+
+      if (chunkRes) {
+        if (chunkRes.ok) {
+          nextOffset = total;
+          done = true;
+          break;
+        }
+        if (!isFinalChunk && chunkRes.status === 308) {
+          const rangeEnd = parseGcsRangeEnd(chunkRes.headers.get("Range"));
+          nextOffset =
+            rangeEnd !== null ? Math.min(end, Math.max(offset, rangeEnd + 1)) : end;
+          done = true;
+          break;
+        }
+
+        const isTransient =
+          chunkRes.status === 429 || chunkRes.status >= 500;
+        if (!isTransient || attempt >= RESUMABLE_MAX_RETRIES) {
+          throw new Error(
+            `Resumable upload chunk failed (${chunkRes.status}) for ${file.name}`
+          );
+        }
+      } else if (attempt >= RESUMABLE_MAX_RETRIES) {
+        throw fetchErr instanceof Error
+          ? fetchErr
+          : new Error(`Network error uploading chunk for ${file.name}`);
+      }
+
+      const backoffMs = 500 * Math.pow(3, attempt);
+      attempt += 1;
+      await sleepMs(backoffMs);
+
+      const confirmed = await queryResumableUploadedOffset(sessionUrl, total);
+      if (confirmed !== null && confirmed > offset) {
+        nextOffset = Math.min(total, confirmed);
+        done = true;
+      }
     }
 
-    onBytesDelta(end - offset);
-    offset = end;
+    const delta = Math.max(0, nextOffset - offset);
+    if (delta > 0) {
+      onBytesDelta(delta);
+    }
+    offset = nextOffset;
   }
 }
 
@@ -354,7 +434,8 @@ export interface LocalUploadItem {
 
 /**
  * Upload one or more local files (or a BIDS directory tree) directly to GCS
- * using backend-signed V4 URLs, returning uploaded object relative paths.
+ * using backend-signed V4 URLs (lazily signed per batch so multi-GB uploads
+ * do not suffer from 15-minute URL expiration), returning uploaded paths.
  */
 export async function uploadFilesToGcs(
   items: LocalUploadItem[],
@@ -392,10 +473,8 @@ export async function uploadFilesToGcs(
   emitProgress(cleanItems[0]?.relativePath);
 
   const SIGN_BATCH_SIZE = 200;
-  const signedTasks: Array<{
-    item: (typeof cleanItems)[number];
-    descriptor: SignedUploadDescriptor;
-  }> = [];
+  const concurrency = Math.max(1, Math.min(options?.concurrency ?? 4, 8));
+  const uploadedRelPaths: string[] = [];
 
   for (let i = 0; i < cleanItems.length; i += SIGN_BATCH_SIZE) {
     const slice = cleanItems.slice(i, i + SIGN_BATCH_SIZE);
@@ -407,45 +486,46 @@ export async function uploadFilesToGcs(
         size_bytes: file.size,
       })),
     });
-    resp.uploads.forEach((descriptor, idx) => {
-      signedTasks.push({ item: slice[idx], descriptor });
-    });
+
+    const batchTasks = resp.uploads.map((descriptor, idx) => ({
+      item: slice[idx],
+      descriptor,
+    }));
+    let cursor = 0;
+
+    const worker = async () => {
+      while (cursor < batchTasks.length) {
+        const taskIdx = cursor++;
+        const { item, descriptor } = batchTasks[taskIdx];
+        emitProgress(descriptor.relative_path);
+        const onBytesDelta = (delta: number) => {
+          uploadedBytes += delta;
+          emitProgress(descriptor.relative_path);
+        };
+        if (descriptor.resumable || descriptor.method === "POST") {
+          await uploadBlobResumable(descriptor, item.file, onBytesDelta);
+        } else {
+          await uploadBlobWithPut(
+            descriptor.upload_url,
+            item.file,
+            descriptor.required_headers,
+            onBytesDelta
+          );
+        }
+        completedFiles += 1;
+        emitProgress(descriptor.relative_path);
+      }
+    };
+
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, batchTasks.length) }, () =>
+        worker()
+      )
+    );
+    uploadedRelPaths.push(...batchTasks.map((t) => t.descriptor.relative_path));
   }
 
-  const concurrency = Math.max(1, Math.min(options?.concurrency ?? 4, 8));
-  let cursor = 0;
-
-  const worker = async () => {
-    while (cursor < signedTasks.length) {
-      const taskIdx = cursor++;
-      const { item, descriptor } = signedTasks[taskIdx];
-      emitProgress(descriptor.relative_path);
-      const onBytesDelta = (delta: number) => {
-        uploadedBytes += delta;
-        emitProgress(descriptor.relative_path);
-      };
-      if (descriptor.resumable || descriptor.method === "POST") {
-        await uploadBlobResumable(descriptor, item.file, onBytesDelta);
-      } else {
-        await uploadBlobWithPut(
-          descriptor.upload_url,
-          item.file,
-          descriptor.required_headers,
-          onBytesDelta
-        );
-      }
-      completedFiles += 1;
-      emitProgress(descriptor.relative_path);
-    }
-  };
-
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, signedTasks.length) }, () =>
-      worker()
-    )
-  );
-
-  return signedTasks.map((t) => t.descriptor.relative_path);
+  return uploadedRelPaths;
 }
 
 /** Get the WebSocket URL for streaming a run (optionally resuming after `lastSeq`). */

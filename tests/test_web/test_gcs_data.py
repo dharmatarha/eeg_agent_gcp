@@ -29,6 +29,10 @@ def test_validate_upload_relative_path_and_dataset_prefix():
         "ds/.git/config",
         "sub//a.fif",
         "a\x00b.fif",
+        "bad\npath.fif",
+        "bad\rpath.fif",
+        "bad\tpath.fif",
+        "ds/ bad /a.fif",
     ):
         with pytest.raises(ValueError):
             validate_upload_relative_path(bad)
@@ -154,3 +158,50 @@ def test_generate_upload_urls_single_bids_resumable_and_keyless_signing():
             client=fake_client,
             credentials=fake_creds,
         )
+
+
+def test_validation_precedes_gcs_client_and_signing_kwargs_modes(monkeypatch):
+    from unittest.mock import patch
+    from src.web.gcs_data import _resolve_signing_kwargs
+
+    with patch("src.web.gcs_data.get_default_gcs_client") as mock_client, \
+         patch("src.web.gcs_data._resolve_signing_kwargs") as mock_sign:
+        with pytest.raises(ValueError, match="Invalid Content-Type"):
+            generate_upload_urls(
+                bucket_name="my-eeg-bucket",
+                files=[{"relative_path": "ok.fif", "content_type": "text/plain\r\nX-Bad: 1"}],
+            )
+        with pytest.raises(ValueError, match="Disallowed"):
+            generate_upload_urls(
+                bucket_name="my-eeg-bucket",
+                files=[{"relative_path": "../escape.fif"}],
+            )
+        mock_client.assert_not_called()
+        mock_sign.assert_not_called()
+
+    local_sa_creds = SimpleNamespace(
+        signer=object(),
+        signer_email="local-sa@proj.iam.gserviceaccount.com",
+        service_account_email="local-sa@proj.iam.gserviceaccount.com",
+        valid=True,
+        token="tok",
+    )
+    monkeypatch.delenv("GCS_SIGNING_SERVICE_ACCOUNT", raising=False)
+    assert _resolve_signing_kwargs(credentials=local_sa_creds) == {"credentials": local_sa_creds}
+
+    monkeypatch.setenv("GCS_SIGNING_SERVICE_ACCOUNT", "impersonated@proj.iam.gserviceaccount.com")
+    assert _resolve_signing_kwargs(credentials=local_sa_creds) == {
+        "service_account_email": "impersonated@proj.iam.gserviceaccount.com",
+        "access_token": "tok",
+    }
+
+    monkeypatch.delenv("GCS_SIGNING_SERVICE_ACCOUNT", raising=False)
+    gce_creds = SimpleNamespace(
+        valid=True,
+        token="ya29.gce",
+        service_account_email="control-plane@proj.iam.gserviceaccount.com",
+    )
+    assert _resolve_signing_kwargs(credentials=gce_creds) == {
+        "service_account_email": "control-plane@proj.iam.gserviceaccount.com",
+        "access_token": "ya29.gce",
+    }

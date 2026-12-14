@@ -1550,13 +1550,19 @@ class TestMilestone2GcsIntegration:
             assert body["tree"] == sample_tree
             mock_list.assert_called_once_with("eeg-dev-bucket", "datasets")
 
-        # 400 on path traversal via generate_upload_urls ValueError
-        with patch("google.cloud.storage.Client"), patch("google.auth.default", return_value=(MagicMock(valid=True, token="tok", service_account_email="sa@proj.iam.gserviceaccount.com"), "proj")):
-            bad_resp = client.post(
-                "/api/data/upload-urls",
-                json={"files": [{"relative_path": "../escape.fif", "size_bytes": 10}]},
-            )
-            assert bad_resp.status_code == 400
+        # 400 on path traversal before touching GCS client or GCP auth
+        bad_resp = client.post(
+            "/api/data/upload-urls",
+            json={"files": [{"relative_path": "../escape.fif", "size_bytes": 10}]},
+        )
+        assert bad_resp.status_code == 400
+
+        # 422 on CRLF / batch-size limits via Pydantic schema
+        too_many_resp = client.post(
+            "/api/data/upload-urls",
+            json={"files": [{"relative_path": f"f_{i}.fif"} for i in range(1001)]},
+        )
+        assert too_many_resp.status_code == 422
 
         fake_payload = {
             "bucket": "eeg-dev-bucket",
@@ -1641,6 +1647,7 @@ class TestMilestone2GcsIntegration:
             "# --- Iteration 1, Code Block 1 ---\nprint('ok')\n",
         )
         gcs_store.write_bytes(gcs_run_id, "plot_1.png", b"\x89PNGcloud", content_type="image/png")
+        gcs_store.write_text(gcs_run_id, "secret.txt", "not-an-image")
         gcs_store.write_text(
             gcs_run_id,
             "run_memory.json",
@@ -1658,7 +1665,10 @@ class TestMilestone2GcsIntegration:
                 "artifacts": {
                     "pipeline_script": f"output/{gcs_run_id}/analysis_pipeline.py",
                     "report": f"output/{gcs_run_id}/final_report.md",
-                    "plots": [f"output/{gcs_run_id}/plot_1.png"],
+                    "plots": [
+                        f"output/{gcs_run_id}/plot_1.png",
+                        f"output/{gcs_run_id}/secret.txt",
+                    ],
                 },
             }),
         )
@@ -1706,13 +1716,29 @@ class TestMilestone2GcsIntegration:
             assert del_resp.status_code == 200
             assert gcs_store.list_files(gcs_run_id) == []
 
+    def test_empty_local_dir_delete_and_nested_run_id_rejected(self, client, output_dir):
+        empty_run = "run_20261214_empty_dir"
+        (output_dir / empty_run).mkdir()
+        assert client.delete(f"/api/runs/{empty_run}").status_code == 200
+        assert not (output_dir / empty_run).exists()
+
+        # URL-encoded backslash or resolved run ID containing slash returns 400 cleanly (never 500)
+        assert client.get("/api/runs/bad%5Cid/state").status_code == 400
+        with patch("src.web.server.resolve_run_id", return_value="bad/id"):
+            assert client.get("/api/runs/alias-bad/state").status_code == 400
+            assert client.delete("/api/runs/alias-bad").status_code == 400
+
     @pytest.mark.asyncio
     async def test_callback_offloads_streamed_plot_to_gcs_without_base64(self):
         import base64
         import uuid
         from types import SimpleNamespace
         from src.web.server import AgentProgressCallbackHandler
-        from src.web.storage import GcsArtifactStore
+        from src.web.storage import (
+            GcsArtifactStore,
+            clear_uploaded_plot_cache,
+            is_plot_already_uploaded,
+        )
 
         objects: dict[str, bytes] = {}
         fake_bucket = SimpleNamespace(
@@ -1728,21 +1754,45 @@ class TestMilestone2GcsIntegration:
         async def broadcast(ev):
             events.append(ev)
 
-        loop = asyncio.get_running_loop()
-        cb = AgentProgressCallbackHandler("run_stream_gcs", loop, broadcast, artifact_store=store)
-        tool_run_id = uuid.uuid4()
-        cb.on_tool_start({"name": "stateful_jupyter_exec"}, json.dumps({"code_string": "plot()"}), run_id=tool_run_id)
-        raw_png = b"\x89PNGstream"
-        cb.on_tool_end(
-            json.dumps({"logs": "done", "error": False, "images": [base64.b64encode(raw_png).decode("ascii")]}),
-            run_id=tool_run_id,
-        )
-        for _ in range(5):
-            await asyncio.sleep(0)
+        clear_uploaded_plot_cache("run_stream_gcs")
+        try:
+            loop = asyncio.get_running_loop()
+            cb = AgentProgressCallbackHandler("run_stream_gcs", loop, broadcast, artifact_store=store)
+            with patch("src.web.server.active_run", {"run_id": "run_stream_gcs"}):
+                # Iteration 1
+                cb.on_chain_start({"name": "executor"}, {}, run_id=uuid.uuid4(), metadata={"langgraph_node": "executor"})
+                tool_run_1 = uuid.uuid4()
+                cb.on_tool_start({"name": "stateful_jupyter_exec"}, json.dumps({"code_string": "plot1()"}), run_id=tool_run_1)
+                raw_png_1 = b"\x89PNGstream1"
+                cb.on_tool_end(
+                    json.dumps({"logs": "done", "error": False, "images": [base64.b64encode(raw_png_1).decode("ascii")]}),
+                    run_id=tool_run_1,
+                )
 
-        plot_ev = next(e for e in events if e["type"] == "plot")
-        assert plot_ev["url"] == "/api/runs/run_stream_gcs/plots/plot_stream_1.png"
-        assert plot_ev["filename"] == "plot_stream_1.png"
-        assert "base64" not in plot_ev
-        assert objects["output/run_stream_gcs/plot_stream_1.png"] == raw_png
+                # Iteration 2 resets per-iteration plot numbering cleanly
+                cb.on_chain_start({"name": "executor"}, {}, run_id=uuid.uuid4(), metadata={"langgraph_node": "executor"})
+                tool_run_2 = uuid.uuid4()
+                cb.on_tool_start({"name": "stateful_jupyter_exec"}, json.dumps({"code_string": "plot2()"}), run_id=tool_run_2)
+                raw_png_2 = b"\x89PNGstream2"
+                cb.on_tool_end(
+                    json.dumps({"logs": "done", "error": False, "images": [base64.b64encode(raw_png_2).decode("ascii")]}),
+                    run_id=tool_run_2,
+                )
+
+            for _ in range(5):
+                await asyncio.sleep(0)
+
+            plot_events = [e for e in events if e["type"] == "plot"]
+            assert len(plot_events) == 2
+            assert plot_events[0]["url"] == "/api/runs/run_stream_gcs/plots/plot_1.png"
+            assert plot_events[0]["filename"] == "plot_1.png"
+            assert "base64" not in plot_events[0]
+            assert plot_events[1]["url"] == "/api/runs/run_stream_gcs/plots/plot_iter2_1.png"
+            assert plot_events[1]["filename"] == "plot_iter2_1.png"
+            assert objects["output/run_stream_gcs/plot_1.png"] == raw_png_1
+            assert objects["output/run_stream_gcs/plot_iter2_1.png"] == raw_png_2
+            assert is_plot_already_uploaded("run_stream_gcs", "plot_1.png", raw_png_1) is True
+            assert is_plot_already_uploaded("run_stream_gcs", "plot_iter2_1.png", raw_png_2) is True
+        finally:
+            clear_uploaded_plot_cache("run_stream_gcs")
 

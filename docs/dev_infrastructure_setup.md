@@ -231,6 +231,7 @@ cat <<'EOF' > /tmp/eeg-gcs-cors.json
     "responseHeader": [
       "Content-Type",
       "Content-Length",
+      "Content-Range",
       "ETag",
       "Location",
       "Range",

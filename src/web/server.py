@@ -25,6 +25,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal, Optional
 from contextlib import asynccontextmanager
+from urllib.parse import quote
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -51,12 +52,17 @@ from src.web.storage import (
     GcsArtifactStore,
     LocalArtifactStore,
     RunArtifactStore,
+    _validate_run_id as _validate_storage_run_id,
+    clear_uploaded_plot_cache,
     decode_base64_image,
     get_artifact_store,
     is_gcs_output_enabled,
+    make_iteration_plot_filename,
     parse_plot_artifact_ref,
+    record_uploaded_plot,
 )
 from src.web.gcs_data import (
+    MAX_UPLOAD_BATCH_FILES,
     generate_upload_urls,
     get_gcs_data_bucket,
     get_gcs_data_prefix,
@@ -99,6 +105,8 @@ class AgentProgressCallbackHandler(BaseCallbackHandler):
         self.tool_inputs = {}
         self.code_block_index = 0
         self.plot_index = 0
+        self.executor_iteration = 0
+        self.iter_plot_index = 0
         self.saw_chain_events = False
 
     def _broadcast(self, event: dict):
@@ -251,10 +259,15 @@ class AgentProgressCallbackHandler(BaseCallbackHandler):
                 })
                 self.code_block_index += 1
 
-                # Broadcast plots (offloading to GCS when enabled to keep event_log lightweight)
+                # Broadcast plots (offloading to GCS when enabled using unified canonical filenames)
                 for img in images:
                     if isinstance(self.artifact_store, GcsArtifactStore):
-                        filename = f"plot_stream_{self.plot_index + 1}.png"
+                        effective_iter = (
+                            self.executor_iteration if self.executor_iteration > 0 else 1
+                        )
+                        filename = make_iteration_plot_filename(
+                            effective_iter, self.iter_plot_index + 1
+                        )
                         try:
                             png_bytes = decode_base64_image(str(img))
                             self.artifact_store.write_bytes(
@@ -263,12 +276,14 @@ class AgentProgressCallbackHandler(BaseCallbackHandler):
                                 png_bytes,
                                 content_type="image/png",
                             )
+                            record_uploaded_plot(self.run_id, filename, png_bytes)
                             self._broadcast({
                                 "type": "plot",
                                 "index": self.plot_index,
                                 "filename": filename,
-                                "url": f"/api/runs/{self.run_id}/plots/{filename}",
+                                "url": _build_plot_api_url(self.run_id, filename),
                             })
+                            self.iter_plot_index += 1
                         except Exception as e:
                             logger.warning(
                                 "Failed to upload streamed plot %d for %s; falling back to inline payload: %s",
@@ -333,6 +348,8 @@ class AgentProgressCallbackHandler(BaseCallbackHandler):
                 })
         elif node_name == "executor":
             self.saw_chain_events = True
+            self.executor_iteration += 1
+            self.iter_plot_index = 0
             if active_run.get("phase") != RunPhase.EXECUTING:
                 active_run["phase"] = RunPhase.EXECUTING
 
@@ -536,7 +553,10 @@ class UploadUrlsRequest(BaseModel):
         None, description="Optional top-level folder prefix for uploaded files"
     )
     files: list[UploadFileSpec] = Field(
-        ..., min_length=1, description="List of files requiring V4 Signed Upload URLs"
+        ...,
+        min_length=1,
+        max_length=MAX_UPLOAD_BATCH_FILES,
+        description="List of files requiring V4 Signed Upload URLs",
     )
 
 
@@ -610,12 +630,24 @@ def _resolve_safe_data_path(rel_path: str) -> str:
     return real_target
 
 
+def _build_plot_api_url(run_id: str, filename: str) -> str:
+    """Return URL-encoded API path for a saved plot artifact."""
+    return f"/api/runs/{quote(run_id, safe='')}/plots/{quote(filename, safe='')}"
+
+
+def _validate_run_id_or_400(resolved_id: str) -> str:
+    """Validate single-segment run ID syntax, raising HTTP 400 if invalid."""
+    try:
+        return _validate_storage_run_id(resolved_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid run ID.")
+
+
 def _resolve_safe_run_dir(resolved_id: str) -> str:
     """Resolve a run output directory under OUTPUT_DIR, blocking traversal and escapes."""
-    if not resolved_id or resolved_id in {".", ".."}:
-        raise HTTPException(status_code=400, detail="Invalid run ID.")
+    clean_id = _validate_run_id_or_400(resolved_id)
     real_output_dir = os.path.realpath(os.path.abspath(OUTPUT_DIR))
-    real_target = os.path.realpath(os.path.abspath(os.path.join(real_output_dir, resolved_id)))
+    real_target = os.path.realpath(os.path.abspath(os.path.join(real_output_dir, clean_id)))
     try:
         contained = os.path.commonpath([real_output_dir, real_target]) == real_output_dir
     except ValueError:
@@ -941,7 +973,8 @@ async def run_execution_loop(run_id: str):
             run["initial_state"]["raw_metadata"] = raw_metadata
         except Exception as e:
             logger.error("Metadata extraction failed for run %s: %s", run_id, e)
-            update_run_status(
+            await asyncio.to_thread(
+                update_run_status,
                 db_target,
                 run_id,
                 RunPhase.FAILED.value,
@@ -987,7 +1020,7 @@ async def run_execution_loop(run_id: str):
                     }
                 )
             run["phase"] = RunPhase.PLANNING
-            update_run_status(db_target, run_id, RunPhase.PLANNING.value)
+            await asyncio.to_thread(update_run_status, db_target, run_id, RunPhase.PLANNING.value)
 
             # Run the graph until it hits the interrupt_before=["approval_gate"]
             # First run: start from initial_state. Subsequent runs (loops): resume execution by passing None
@@ -1005,7 +1038,9 @@ async def run_execution_loop(run_id: str):
 
             # --- Phase 2: HITL — wait for user decision ---
             run["phase"] = RunPhase.AWAITING_HITL
-            update_run_status(db_target, run_id, RunPhase.AWAITING_HITL.value)
+            await asyncio.to_thread(
+                update_run_status, db_target, run_id, RunPhase.AWAITING_HITL.value
+            )
             await broadcast_event({"type": "hitl_required", "plan": plan_text})
 
             # Wait for the HITL event to be set (triggered from WS client or REST call)
@@ -1023,7 +1058,13 @@ async def run_execution_loop(run_id: str):
                 logger.info("Run %s: HITL cancelled by client.", run_id)
                 run["phase"] = RunPhase.FAILED
                 run["cancelled"] = True
-                update_run_status(db_target, run_id, RunPhase.FAILED.value, failure_reason="cancelled")
+                await asyncio.to_thread(
+                    update_run_status,
+                    db_target,
+                    run_id,
+                    RunPhase.FAILED.value,
+                    failure_reason="cancelled",
+                )
                 await broadcast_event(
                     {"type": "cancelled", "thread_id": run_id, "message": "Run cancelled."}
                 )
@@ -1032,7 +1073,8 @@ async def run_execution_loop(run_id: str):
             if hitl_decision.get("decision") == "reject":
                 run["phase"] = RunPhase.FAILED
                 run["plan_rejected"] = True
-                update_run_status(
+                await asyncio.to_thread(
+                    update_run_status,
                     db_target,
                     run_id,
                     RunPhase.FAILED.value,
@@ -1059,7 +1101,9 @@ async def run_execution_loop(run_id: str):
                         "planner_feedback": feedback,
                     },
                 )
-                update_run_status(db_target, run_id, RunPhase.PLANNING.value)
+                await asyncio.to_thread(
+                    update_run_status, db_target, run_id, RunPhase.PLANNING.value
+                )
                 await broadcast_event(
                     {
                         "type": "status",
@@ -1077,7 +1121,9 @@ async def run_execution_loop(run_id: str):
                         "planner_feedback": "",
                     },
                 )
-                update_run_status(db_target, run_id, RunPhase.EXECUTING.value)
+                await asyncio.to_thread(
+                    update_run_status, db_target, run_id, RunPhase.EXECUTING.value
+                )
                 break
 
         # Ensure the per-run sandbox output directory exists (in local mode) and kernel is fresh before Phase 3 execution
@@ -1095,7 +1141,7 @@ async def run_execution_loop(run_id: str):
             }
         )
         run["phase"] = RunPhase.EXECUTING
-        update_run_status(db_target, run_id, RunPhase.EXECUTING.value)
+        await asyncio.to_thread(update_run_status, db_target, run_id, RunPhase.EXECUTING.value)
 
         phase2_queue: asyncio.Queue = asyncio.Queue()
         phase2_done = object()
@@ -1127,7 +1173,9 @@ async def run_execution_loop(run_id: str):
             if node_name == "executor":
                 if not cb.saw_chain_events:
                     run["phase"] = RunPhase.EXECUTING
-                update_run_status(db_target, run_id, RunPhase.EXECUTING.value)
+                await asyncio.to_thread(
+                    update_run_status, db_target, run_id, RunPhase.EXECUTING.value
+                )
                 code_blocks = node_data.get("executed_code_blocks", [])
                 plots = node_data.get("generated_plots", [])
 
@@ -1154,7 +1202,7 @@ async def run_execution_loop(run_id: str):
                                     "type": "plot",
                                     "index": cb.plot_index,
                                     "filename": ref_fn,
-                                    "url": f"/api/runs/{run_id}/plots/{ref_fn}",
+                                    "url": _build_plot_api_url(run_id, ref_fn),
                                 }
                             )
                         else:
@@ -1177,7 +1225,13 @@ async def run_execution_loop(run_id: str):
                 is_approved = node_data.get("is_approved", False)
                 if not cb.saw_chain_events:
                     run["phase"] = RunPhase.REVIEWING
-                update_run_status(db_target, run_id, RunPhase.REVIEWING.value, is_approved=is_approved)
+                await asyncio.to_thread(
+                    update_run_status,
+                    db_target,
+                    run_id,
+                    RunPhase.REVIEWING.value,
+                    is_approved=is_approved,
+                )
 
                 await broadcast_event(
                     {
@@ -1226,7 +1280,7 @@ async def run_execution_loop(run_id: str):
 
         # --- Phase 4: Finalize ---
         run["phase"] = RunPhase.COMPLETED
-        update_run_status(db_target, run_id, RunPhase.COMPLETED.value)
+        await asyncio.to_thread(update_run_status, db_target, run_id, RunPhase.COMPLETED.value)
         await broadcast_event(
             {
                 "type": "status",
@@ -1247,10 +1301,16 @@ async def run_execution_loop(run_id: str):
             artifact_store=artifact_store,
         )
         await asyncio.to_thread(prune_intermediate_checkpoints, db_target, run_id)
-        update_run_status(db_target, run_id, RunPhase.COMPLETED.value, is_approved=result.get("is_approved"))
+        await asyncio.to_thread(
+            update_run_status,
+            db_target,
+            run_id,
+            RunPhase.COMPLETED.value,
+            is_approved=result.get("is_approved"),
+        )
 
         if result.get("summary"):
-            update_run_summary(db_target, run_id, result["summary"])
+            await asyncio.to_thread(update_run_summary, db_target, run_id, result["summary"])
 
         await broadcast_event(
             {
@@ -1269,7 +1329,9 @@ async def run_execution_loop(run_id: str):
 
     except asyncio.CancelledError:
         logger.warning("Run %s background task was cancelled.", run_id)
-        update_run_status(db_target, run_id, RunPhase.FAILED.value, failure_reason="cancelled")
+        await asyncio.to_thread(
+            update_run_status, db_target, run_id, RunPhase.FAILED.value, failure_reason="cancelled"
+        )
         if not run.get("cancelled"):
             try:
                 await broadcast_event(
@@ -1280,7 +1342,8 @@ async def run_execution_loop(run_id: str):
     except Exception as e:
         logger.error("Run %s failed: %s", run_id, e, exc_info=True)
         run["error"] = str(e)
-        update_run_status(
+        await asyncio.to_thread(
+            update_run_status,
             db_target,
             run_id,
             RunPhase.FAILED.value,
@@ -1291,6 +1354,7 @@ async def run_execution_loop(run_id: str):
         except Exception:
             pass
     finally:
+        clear_uploaded_plot_cache(run_id)
         if entered_phase_3:
             try:
                 await asyncio.to_thread(_cleanup_sandbox_kernel, bool(run.get("cancelled")))
@@ -1481,7 +1545,7 @@ def _normalize_state_plots_for_api(resolved_id: str, raw_plots: Any) -> list[str
         except ValueError:
             ref_fn = None
         if ref_fn is not None:
-            normalized.append(f"/api/runs/{resolved_id}/plots/{ref_fn}")
+            normalized.append(_build_plot_api_url(resolved_id, ref_fn))
         elif isinstance(item, str):
             normalized.append(item)
     return normalized
@@ -1560,8 +1624,10 @@ def _hydrate_non_active_run_state(
                     rel_fn = norm_p[len(expected_prefix):] if norm_p.startswith(expected_prefix) else norm_p
                     if "/" in rel_fn or ".." in rel_fn:
                         continue
+                    if os.path.splitext(rel_fn.lower())[1] not in ALLOWED_PLOT_MEDIA_TYPES:
+                        continue
                     if store.exists(resolved_id, rel_fn):
-                        plots.append(f"/api/runs/{resolved_id}/plots/{rel_fn}")
+                        plots.append(_build_plot_api_url(resolved_id, rel_fn))
 
             code_blocks = []
             if store.exists(resolved_id, "analysis_pipeline.py"):
@@ -1930,12 +1996,13 @@ async def delete_run(
     if not allowed:
         raise HTTPException(status_code=403, detail=reason)
 
-    _resolve_safe_run_dir(resolved_id)
+    run_dir = _resolve_safe_run_dir(resolved_id)
     store = _get_artifact_store()
 
     run_record = await asyncio.to_thread(get_run_by_id, db_target, resolved_id)
     artifact_files = await asyncio.to_thread(store.list_files, resolved_id)
-    if not run_record and not artifact_files:
+    local_dir_exists = isinstance(store, LocalArtifactStore) and os.path.isdir(run_dir)
+    if not run_record and not artifact_files and not local_dir_exists:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
 
     await asyncio.to_thread(delete_run_db, db_target, resolved_id)

@@ -2,6 +2,7 @@
 
 from abc import ABC, abstractmethod
 import base64
+import hashlib
 import os
 import posixpath
 import re
@@ -10,6 +11,12 @@ import threading
 from typing import Any, Optional
 
 PLOT_ARTIFACT_PREFIX = "artifact:"
+
+_GCS_CLIENT_LOCK = threading.Lock()
+_DEFAULT_GCS_CLIENT: Any = None
+
+_UPLOADED_PLOT_LOCK = threading.Lock()
+_UPLOADED_PLOT_HASHES: dict[str, dict[str, str]] = {}
 
 
 def _validate_run_id(run_id: str) -> str:
@@ -65,7 +72,58 @@ def decode_base64_image(img_b64: str) -> bytes:
     cleaned = re.sub(r"\s+", "", cleaned)
     if not cleaned:
         raise ValueError("Empty base64 image payload.")
-    return base64.b64decode(cleaned)
+    return base64.b64decode(cleaned, validate=True)
+
+
+def make_iteration_plot_filename(iteration: int, plot_number: int) -> str:
+    """Return canonical plot filename (`plot_<n>.png` or `plot_iter<k>_<n>.png`)."""
+    return f"plot_{plot_number}.png" if iteration <= 1 else f"plot_iter{iteration}_{plot_number}.png"
+
+
+def compute_plot_sha256(data: bytes) -> str:
+    """Compute SHA-256 hex digest for plot bytes."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def record_uploaded_plot(run_id: str, filename: str, data: bytes) -> None:
+    """Record a plot filename and content digest as already persisted for `run_id`."""
+    digest = compute_plot_sha256(data)
+    with _UPLOADED_PLOT_LOCK:
+        _UPLOADED_PLOT_HASHES.setdefault(run_id, {})[filename] = digest
+
+
+def is_plot_already_uploaded(run_id: str, filename: str, data: bytes) -> bool:
+    """Return True if the exact plot bytes were already persisted under `(run_id, filename)`."""
+    digest = compute_plot_sha256(data)
+    with _UPLOADED_PLOT_LOCK:
+        return _UPLOADED_PLOT_HASHES.get(run_id, {}).get(filename) == digest
+
+
+def clear_uploaded_plot_cache(run_id: Optional[str] = None) -> None:
+    """Clear tracked uploaded plot hashes for one run or all runs."""
+    with _UPLOADED_PLOT_LOCK:
+        if run_id is not None:
+            _UPLOADED_PLOT_HASHES.pop(run_id, None)
+        else:
+            _UPLOADED_PLOT_HASHES.clear()
+
+
+def get_default_gcs_client() -> Any:
+    """Lazily instantiate and cache a thread-safe default `google.cloud.storage.Client`."""
+    global _DEFAULT_GCS_CLIENT
+    with _GCS_CLIENT_LOCK:
+        if _DEFAULT_GCS_CLIENT is None:
+            from google.cloud import storage
+
+            _DEFAULT_GCS_CLIENT = storage.Client()
+        return _DEFAULT_GCS_CLIENT
+
+
+def reset_gcs_client_cache() -> None:
+    """Clear the cached default GCS client (intended for unit tests)."""
+    global _DEFAULT_GCS_CLIENT
+    with _GCS_CLIENT_LOCK:
+        _DEFAULT_GCS_CLIENT = None
 
 
 def _infer_text_content_type(filename: str) -> str:
@@ -265,11 +323,8 @@ class GcsArtifactStore(RunArtifactStore):
         self._client = client
 
     def _get_bucket(self):
-        if self._client is None:
-            from google.cloud import storage
-
-            self._client = storage.Client()
-        return self._client.bucket(self.bucket_name)
+        client = self._client if self._client is not None else get_default_gcs_client()
+        return client.bucket(self.bucket_name)
 
     def _run_prefix(self, run_id: str) -> str:
         clean_id = _validate_run_id(run_id)

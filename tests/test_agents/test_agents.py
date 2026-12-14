@@ -63,6 +63,7 @@ def test_prepare_critic_image_prefix_invalid_and_downscale():
     valid_b64 = base64.b64encode(b"hello-world").decode("ascii")
     assert _prepare_critic_image(f"data:image/png;base64,{valid_b64}") == valid_b64
     assert _prepare_critic_image("not!valid!base64!") is None
+    assert _prepare_critic_image("artifact:../escape.png", thread_id="run_1") is None
 
     # Generate a real PNG and force downscaling via tiny max_bytes/max_dim
     from PIL import Image

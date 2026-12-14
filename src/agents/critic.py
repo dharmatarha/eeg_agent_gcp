@@ -30,7 +30,11 @@ def _prepare_critic_image(
     if not isinstance(img_b64, str):
         return None
 
-    ref_filename = parse_plot_artifact_ref(img_b64)
+    try:
+        ref_filename = parse_plot_artifact_ref(img_b64)
+    except ValueError as e:
+        logger.warning("Skipping invalid plot artifact reference in Critic: %s", e)
+        return None
     if ref_filename is not None:
         if not thread_id:
             logger.warning("Cannot resolve plot artifact %r without thread_id.", ref_filename)

@@ -164,3 +164,43 @@ def test_plot_artifact_ref_and_base64_helpers():
     raw = b"\x89PNG\r\n"
     encoded = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
     assert decode_base64_image(encoded) == raw
+    with pytest.raises(Exception):
+        decode_base64_image("not!valid!base64!")
+
+
+def test_gcs_client_cache_and_plot_dedup_cache(monkeypatch):
+    from unittest.mock import MagicMock
+    from src.web.storage import (
+        clear_uploaded_plot_cache,
+        get_default_gcs_client,
+        is_plot_already_uploaded,
+        make_iteration_plot_filename,
+        record_uploaded_plot,
+        reset_gcs_client_cache,
+    )
+
+    reset_gcs_client_cache()
+    mock_client_cls = MagicMock(side_effect=[object(), object()])
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("google.cloud.storage.Client", mock_client_cls)
+        c1 = get_default_gcs_client()
+        c2 = get_default_gcs_client()
+        assert c1 is c2
+        assert mock_client_cls.call_count == 1
+        reset_gcs_client_cache()
+        c3 = get_default_gcs_client()
+        assert c3 is not c1
+        assert mock_client_cls.call_count == 2
+    reset_gcs_client_cache()
+
+    assert make_iteration_plot_filename(1, 1) == "plot_1.png"
+    assert make_iteration_plot_filename(2, 3) == "plot_iter2_3.png"
+
+    clear_uploaded_plot_cache("run_dedup")
+    data = b"\x89PNG-bytes"
+    assert is_plot_already_uploaded("run_dedup", "plot_1.png", data) is False
+    record_uploaded_plot("run_dedup", "plot_1.png", data)
+    assert is_plot_already_uploaded("run_dedup", "plot_1.png", data) is True
+    assert is_plot_already_uploaded("run_dedup", "plot_1.png", b"other") is False
+    clear_uploaded_plot_cache("run_dedup")
+    assert is_plot_already_uploaded("run_dedup", "plot_1.png", data) is False

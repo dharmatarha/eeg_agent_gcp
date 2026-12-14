@@ -522,6 +522,7 @@ def test_executor_node_offloads_plots_when_gcs_output_enabled(monkeypatch):
     import base64
     import json
     from langchain_core.messages import ToolMessage
+    from src.web.storage import clear_uploaded_plot_cache, record_uploaded_plot
 
     raw_png = b"\x89PNG\r\n\x1a\noffload-test"
     msg = MagicMock(spec=ToolMessage)
@@ -537,19 +538,36 @@ def test_executor_node_offloads_plots_when_gcs_output_enabled(monkeypatch):
     mock_agent.invoke.return_value = {"messages": [msg]}
     mock_store = MagicMock()
 
+    clear_uploaded_plot_cache("run_gcs_offload")
     monkeypatch.setenv("GCS_OUTPUT_BUCKET", "eeg-out-bucket")
-    with patch("src.graph.workflow.get_executor_agent", return_value=mock_agent), \
-         patch("src.graph.workflow.get_artifact_store", return_value=mock_store):
-        result = executor_node(
-            {"analysis_plan": "Plan", "retry_count": 0},
-            config={"configurable": {"thread_id": "run_gcs_offload"}},
+    try:
+        with patch("src.graph.workflow.get_executor_agent", return_value=mock_agent), \
+             patch("src.graph.workflow.get_artifact_store", return_value=mock_store):
+            result = executor_node(
+                {"analysis_plan": "Plan", "retry_count": 0},
+                config={"configurable": {"thread_id": "run_gcs_offload"}},
+            )
+
+        assert result["generated_plots"] == ["artifact:plot_1.png"]
+        mock_store.write_bytes.assert_called_once_with(
+            "run_gcs_offload",
+            "plot_1.png",
+            raw_png,
+            content_type="image/png",
         )
 
-    assert result["generated_plots"] == ["artifact:plot_1.png"]
-    mock_store.write_bytes.assert_called_once_with(
-        "run_gcs_offload",
-        "plot_1.png",
-        raw_png,
-        content_type="image/png",
-    )
+        # When the streaming callback already uploaded exact bytes, executor skips duplicate upload
+        mock_store.write_bytes.reset_mock()
+        clear_uploaded_plot_cache("run_gcs_offload")
+        record_uploaded_plot("run_gcs_offload", "plot_1.png", raw_png)
+        with patch("src.graph.workflow.get_executor_agent", return_value=mock_agent), \
+             patch("src.graph.workflow.get_artifact_store", return_value=mock_store):
+            result2 = executor_node(
+                {"analysis_plan": "Plan", "retry_count": 0},
+                config={"configurable": {"thread_id": "run_gcs_offload"}},
+            )
+        assert result2["generated_plots"] == ["artifact:plot_1.png"]
+        mock_store.write_bytes.assert_not_called()
+    finally:
+        clear_uploaded_plot_cache("run_gcs_offload")
 
