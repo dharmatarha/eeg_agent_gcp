@@ -1,0 +1,11 @@
+# Additional dependencies for the web bridge server (on top of requirements.txt)
+-r requirements.txt
+fastapi
+uvicorn[standard]
+python-multipart
+psycopg[binary]
+psycopg-pool
+langgraph-checkpoint-postgres
+google-cloud-storage
+google-cloud-compute
+google-auth

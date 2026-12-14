@@ -1,0 +1,391 @@
+"""
+Tests for src.web.finalize — the shared post-processing / output generation logic.
+"""
+
+import json
+import os
+import tempfile
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from src.web.finalize import (
+    AUDIT_APPENDIX_MARKER,
+    finalize_run,
+    generate_run_summary,
+    build_fallback_summary,
+    split_report_sections,
+)
+
+
+@pytest.fixture
+def mock_app_and_state():
+    """Create a mock graph app with realistic state data."""
+    state_values = {
+        "user_directive": "Perform ERP analysis on auditory oddball data",
+        "data_path": "/mnt/data/sample.fif",
+        "raw_metadata": json.dumps({"n_channels": 64, "sfreq": 256}),
+        "analysis_plan": "## Plan\n1. Load data\n2. Filter\n3. Epoch\n4. Average",
+        "execution_logs": ["Loaded data successfully", "Applied bandpass filter"],
+        "generated_plots": [],  # No plots by default
+        "error_count": 0,
+        "critic_feedback": "APPROVE: Analysis looks correct. Methods section follows.",
+        "is_approved": True,
+        "rag_history": [
+            {
+                "query": "N400 ERP filter settings",
+                "paradigm": "ERP",
+                "target": "methods",
+                "results": "Use 0.1-30 Hz bandpass filter.",
+            }
+        ],
+        "executed_code_blocks": [
+            {
+                "code": "import mne\nraw = mne.io.read_raw_fif('/mnt/data/sample.fif', preload=False)",
+                "logs": "Reading raw data...\nReady.",
+                "error": False,
+            },
+            {
+                "code": "raw.filter(0.1, 30)",
+                "logs": "Filtering...\nDone.",
+                "error": False,
+            },
+        ],
+    }
+
+    mock_state = MagicMock()
+    mock_state.values = state_values
+
+    mock_app = MagicMock()
+    mock_app.get_state.return_value = mock_state
+
+    return mock_app, state_values
+
+
+class TestFinalizeRun:
+    """Tests for the finalize_run function."""
+
+    def test_creates_output_directory(self, mock_app_and_state, tmp_path):
+        """finalize_run creates the output directory structure."""
+        app, _ = mock_app_and_state
+        config = {"configurable": {"thread_id": "test_run_001"}}
+
+        result = finalize_run(
+            app, config, "test_run_001", "Test directive", output_base_dir=str(tmp_path)
+        )
+
+        assert os.path.isdir(result["output_dir"])
+        assert result["output_dir"] == str(tmp_path / "test_run_001")
+
+    def test_generates_report(self, mock_app_and_state, tmp_path):
+        """finalize_run generates a final_report.md with all sections."""
+        app, _ = mock_app_and_state
+        config = {"configurable": {"thread_id": "test_run_002"}}
+
+        result = finalize_run(
+            app, config, "test_run_002", "ERP analysis", output_base_dir=str(tmp_path)
+        )
+
+        assert os.path.exists(result["report_path"])
+
+        with open(result["report_path"], "r") as f:
+            content = f.read()
+
+        # Check reader-first report sections
+        assert "# Final Analysis Report - Session `test_run_002`" in content
+        assert "## Executive Summary" in content
+        assert "## Methods, Results & Quality Assurance" in content
+        assert "APPROVE" in content
+        assert AUDIT_APPENDIX_MARKER in content
+        assert "## Detailed Audit & Provenance" in content
+        assert "ERP analysis" in content  # directive
+        assert "### 2. Analysis Plan Executed" in content
+        assert "### 3. RAG Retrieval Audit Log" in content
+        assert "N400 ERP filter settings" in content  # RAG query
+        assert "### 4. Code Execution Trace" in content
+        assert "import mne" in content  # code block
+
+        # Primary summary/results must appear before the audit appendix
+        assert content.index("## Executive Summary") < content.index(AUDIT_APPENDIX_MARKER)
+        assert content.index("## Methods, Results & Quality Assurance") < content.index(
+            AUDIT_APPENDIX_MARKER
+        )
+
+    def test_generates_pipeline_script(self, mock_app_and_state, tmp_path):
+        """finalize_run compiles successful code blocks into analysis_pipeline.py."""
+        app, _ = mock_app_and_state
+        config = {"configurable": {"thread_id": "test_run_003"}}
+
+        result = finalize_run(
+            app, config, "test_run_003", "Test", output_base_dir=str(tmp_path)
+        )
+
+        assert result["pipeline_path"] is not None
+        assert os.path.exists(result["pipeline_path"])
+
+        with open(result["pipeline_path"], "r") as f:
+            content = f.read()
+
+        assert "#!/usr/bin/env python" in content
+        assert "import mne" in content
+        assert "MNE_MEMMAP_MIN_SIZE" in content
+        assert "Code Block 1" in content
+        assert "Code Block 2" in content
+
+    def test_skips_failed_code_blocks_in_pipeline(self, mock_app_and_state, tmp_path):
+        """Failed code blocks are NOT included in analysis_pipeline.py."""
+        app, state = mock_app_and_state
+        state["executed_code_blocks"].append(
+            {"code": "broken_code()", "logs": "NameError", "error": True}
+        )
+        config = {"configurable": {"thread_id": "test_run_004"}}
+
+        result = finalize_run(
+            app, config, "test_run_004", "Test", output_base_dir=str(tmp_path)
+        )
+
+        with open(result["pipeline_path"], "r") as f:
+            content = f.read()
+
+        assert "broken_code()" not in content
+
+    def test_no_pipeline_when_no_successful_code(self, mock_app_and_state, tmp_path):
+        """If all code blocks failed, no pipeline script is generated."""
+        app, state = mock_app_and_state
+        state["executed_code_blocks"] = [
+            {"code": "fail()", "logs": "Error", "error": True}
+        ]
+        config = {"configurable": {"thread_id": "test_run_005"}}
+
+        result = finalize_run(
+            app, config, "test_run_005", "Test", output_base_dir=str(tmp_path)
+        )
+
+        assert result["pipeline_path"] is None
+
+    def test_generates_run_memory(self, mock_app_and_state, tmp_path):
+        """finalize_run saves a valid run_memory.json."""
+        app, _ = mock_app_and_state
+        config = {"configurable": {"thread_id": "test_run_006"}}
+
+        result = finalize_run(
+            app, config, "test_run_006", "Memory test", output_base_dir=str(tmp_path)
+        )
+
+        assert os.path.exists(result["memory_path"])
+
+        with open(result["memory_path"], "r") as f:
+            memory = json.load(f)
+
+        assert memory["thread_id"] == "test_run_006"
+        assert memory["user_directive"] == "Memory test"
+        assert memory["is_approved"] is True
+        assert memory["error_count"] == 0
+        assert "report" in memory["artifacts"]
+        assert memory["artifacts"]["pipeline_script"] is not None
+
+    def test_saves_plots_to_disk(self, mock_app_and_state, tmp_path):
+        """finalize_run decodes and saves base64 plot images."""
+        import base64
+
+        app, state = mock_app_and_state
+        # Create a minimal valid PNG (1x1 pixel)
+        # This is the smallest valid PNG file
+        tiny_png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01"
+            b"\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00"
+            b"\x00\x00\x0cIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00"
+            b"\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        state["generated_plots"] = [base64.b64encode(tiny_png).decode()]
+        config = {"configurable": {"thread_id": "test_run_007"}}
+
+        result = finalize_run(
+            app, config, "test_run_007", "Plot test", output_base_dir=str(tmp_path)
+        )
+
+        assert len(result["plot_files"]) == 1
+        assert result["plot_files"][0] == "plot_1.png"
+        assert os.path.exists(os.path.join(result["output_dir"], "plot_1.png"))
+
+    def test_report_includes_plot_references(self, mock_app_and_state, tmp_path):
+        """When plots exist, the report includes image references."""
+        import base64
+
+        app, state = mock_app_and_state
+        tiny_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 50  # Not a real PNG but will decode
+        state["generated_plots"] = [base64.b64encode(tiny_png).decode()]
+        config = {"configurable": {"thread_id": "test_run_008"}}
+
+        result = finalize_run(
+            app, config, "test_run_008", "Test", output_base_dir=str(tmp_path)
+        )
+
+        with open(result["report_path"], "r") as f:
+            content = f.read()
+
+        assert "## Visual Artifacts" in content
+        assert "![plot_1.png]" in content
+        assert content.index("## Visual Artifacts") < content.index(AUDIT_APPENDIX_MARKER)
+
+    def test_handles_empty_state(self, tmp_path):
+        """finalize_run handles a minimal/empty state without crashing."""
+        state_values = {
+            "raw_metadata": "{}",
+            "analysis_plan": "",
+            "execution_logs": [],
+            "generated_plots": [],
+            "error_count": 0,
+            "critic_feedback": "",
+            "is_approved": False,
+            "rag_history": [],
+            "executed_code_blocks": [],
+            "data_path": "/mnt/data/test",
+        }
+
+        mock_state = MagicMock()
+        mock_state.values = state_values
+        mock_app = MagicMock()
+        mock_app.get_state.return_value = mock_state
+        config = {"configurable": {"thread_id": "test_run_009"}}
+
+        result = finalize_run(
+            mock_app, config, "test_run_009", "", output_base_dir=str(tmp_path)
+        )
+
+        assert os.path.exists(result["report_path"])
+        assert result["pipeline_path"] is None
+        assert result["plot_files"] == []
+
+    def test_persists_name_and_fallback_summary(self, mock_app_and_state, tmp_path):
+        """finalize_run saves name and auto-generated summary into run_memory.json."""
+        app, _ = mock_app_and_state
+        config = {"configurable": {"thread_id": "test_run_010"}}
+
+        result = finalize_run(
+            app,
+            config,
+            "test_run_010",
+            "ERP analysis",
+            output_base_dir=str(tmp_path),
+            run_name="erp-n400-run",
+        )
+
+        assert result["name"] == "erp-n400-run"
+        assert "sample.fif" in result["summary"]
+        with open(result["memory_path"], "r") as f:
+            memory = json.load(f)
+        assert memory["name"] == "erp-n400-run"
+        assert memory["summary"] == result["summary"]
+
+    def test_generate_run_summary_with_mock_llm_and_fallback(self):
+        """generate_run_summary uses LLM output when available and falls back on error."""
+        mock_llm = MagicMock()
+        mock_llm.invoke.return_value = MagicMock(content="Concise LLM summary of ERP run.")
+        with patch("src.agents.llm_factory.get_llm", return_value=mock_llm):
+            res = generate_run_summary(
+                "ERP", "/mnt/data/a.fif", "Plan", "APPROVE", True, 2, 1, use_llm=True
+            )
+        assert res == "Concise LLM summary of ERP run."
+
+        with patch("src.agents.llm_factory.get_llm", side_effect=RuntimeError("API down")):
+            fallback = generate_run_summary(
+                "ERP", "/mnt/data/a.fif", "Plan", "APPROVE", True, 2, 1, use_llm=True
+            )
+        assert fallback == build_fallback_summary("ERP", "/mnt/data/a.fif", True, 2, 1, "APPROVE")
+
+    def test_split_report_sections_new_legacy_and_plain(self, mock_app_and_state, tmp_path):
+        """split_report_sections handles reader-first, legacy, and plain markdown."""
+        app, _ = mock_app_and_state
+        config = {"configurable": {"thread_id": "test_run_011"}}
+        result = finalize_run(
+            app, config, "test_run_011", "Split test", output_base_dir=str(tmp_path)
+        )
+        with open(result["report_path"], "r") as f:
+            new_md = f.read()
+
+        primary, audit = split_report_sections(new_md)
+        assert "## Executive Summary" in primary
+        assert "## Methods, Results & Quality Assurance" in primary
+        assert "RAG Retrieval Audit Log" not in primary
+        assert "## Detailed Audit & Provenance" in audit
+        assert "N400 ERP filter settings" in audit
+        assert "<details>" not in audit
+
+        legacy_md = (
+            "# Final Analysis Report - Session `legacy_1`\n\n"
+            "## 1. User Directive & Raw Metadata\nDirective: Test\n\n"
+            "## 2. Plan Executed\nStep 1\n\n"
+            "## 3. RAG Retrieval Audit Log\n<details>\n<summary>Ref</summary>\nChunk A\n</details>\n\n"
+            "## 4. Code Execution Trace\n`print(1)`\n\n"
+            "## 5. Critic Feedback & Quality Assurance\nAPPROVE\n\n"
+            "## 6. Visual Artifacts\n![plot_1.png](plot_1.png)\n"
+        )
+        leg_primary, leg_audit = split_report_sections(legacy_md, summary="Short summary.")
+        assert "## Executive Summary\nShort summary." in leg_primary
+        assert "## 5. Critic Feedback & Quality Assurance" in leg_primary
+        assert "![plot_1.png](plot_1.png)" in leg_primary
+        assert "Directive: Test" not in leg_primary
+        assert "## Detailed Audit & Provenance" in leg_audit
+        assert "Chunk A" in leg_audit
+        assert "<details>" not in leg_audit
+
+        plain_primary, plain_audit = split_report_sections("# Plain Report\nJust text.")
+        assert plain_primary == "# Plain Report\nJust text."
+        assert plain_audit == ""
+
+    def test_persists_iteration_tags_and_retry_count(self, mock_app_and_state, tmp_path):
+        """finalize_run records retry_count in run_memory and iteration labels in script/report."""
+        app, state = mock_app_and_state
+        state["retry_count"] = 1
+        state["executed_code_blocks"][0]["iteration"] = 1
+        state["executed_code_blocks"][1]["iteration"] = 2
+        config = {"configurable": {"thread_id": "test_run_012"}}
+
+        result = finalize_run(
+            app, config, "test_run_012", "Retry trace", output_base_dir=str(tmp_path)
+        )
+        with open(result["pipeline_path"], "r") as f:
+            pipeline_txt = f.read()
+        with open(result["report_path"], "r") as f:
+            report_txt = f.read()
+        with open(result["memory_path"], "r") as f:
+            memory = json.load(f)
+
+        assert "# --- Iteration 1, Code Block 1 ---" in pipeline_txt
+        assert "# --- Iteration 2, Code Block 2 ---" in pipeline_txt
+        assert "#### Block 1 [Iteration 1]" in report_txt
+        assert "#### Block 2 [Iteration 2]" in report_txt
+        assert memory["retry_count"] == 1
+        assert memory["code_block_count"] == 2
+
+    def test_dedupes_consecutive_identical_code_and_strips_plot_prefix(self, mock_app_and_state, tmp_path):
+        """Consecutive identical blocks are deduplicated and data-URI plot prefixes are stripped."""
+        import base64
+
+        app, state = mock_app_and_state
+        tiny_png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01"
+            b"\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00"
+            b"\x00\x00\x0cIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00"
+            b"\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        state["generated_plots"] = ["data:image/png;base64," + base64.b64encode(tiny_png).decode()]
+        state["executed_code_blocks"] = [
+            {"code": "x = 1", "logs": "ok", "error": False, "iteration": 1},
+            {"code": "x = 1", "logs": "ok", "error": False, "iteration": 2},
+        ]
+        config = {"configurable": {"thread_id": "test_run_013"}}
+
+        result = finalize_run(
+            app, config, "test_run_013", "Dedupe test", output_base_dir=str(tmp_path)
+        )
+        with open(result["pipeline_path"], "r", encoding="utf-8") as f:
+            pipeline_txt = f.read()
+        with open(result["memory_path"], "r", encoding="utf-8") as f:
+            memory = json.load(f)
+
+        assert pipeline_txt.count("x = 1") == 1
+        assert memory["code_block_count"] == 1
+        assert result["plot_files"] == ["plot_1.png"]
+        assert os.path.getsize(os.path.join(result["output_dir"], "plot_1.png")) == len(tiny_png)

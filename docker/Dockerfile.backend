@@ -1,0 +1,45 @@
+# Use modern Python 3.12 slim image
+FROM python:3.12-slim
+
+ARG INSTALL_INGEST=false
+
+# Install system dependencies
+RUN apt-get update && apt-get install -y \
+    build-essential \
+    git \
+    && rm -rf /var/lib/apt/lists/*
+
+# Set working directory
+WORKDIR /workspace
+
+# Copy dependencies first for layer caching
+COPY requirements.txt requirements-web.txt requirements-ingest.txt pyproject.toml ./
+
+# Install Python runtime dependencies (and optional heavy Docling ingestion stack if enabled)
+RUN pip3 install --no-cache-dir --upgrade pip \
+    && pip3 install --no-cache-dir -r requirements-web.txt \
+    && if [ "$INSTALL_INGEST" = "true" ]; then pip3 install --no-cache-dir -r requirements-ingest.txt; fi
+
+# Copy application code and scripts
+COPY src/ ./src
+COPY scripts/ ./scripts
+COPY main.py config.json ./
+
+# Install package in editable mode without duplicating dependency resolution
+RUN pip3 install --no-cache-dir --no-deps -e .
+
+# Expose FastAPI port
+EXPOSE 8000
+
+# Set environment variables
+ENV PYTHONUNBUFFERED=1
+
+# Run as non-root user so bind-mounted host outputs and logs remain host-writable
+RUN mkdir -p /workspace/data /workspace/output /workspace/logs /workspace/chroma_data \
+    && useradd -m -u 1000 -s /bin/bash appuser \
+    && chown -R appuser:appuser /workspace
+
+USER appuser
+
+# Command to run the FastAPI app with 25s WebSocket keepalives
+CMD ["uvicorn", "src.web.server:app", "--host", "0.0.0.0", "--port", "8000", "--ws-ping-interval", "25", "--ws-ping-timeout", "25"]

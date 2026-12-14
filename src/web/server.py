@@ -1,0 +1,1797 @@
+"""
+FastAPI bridge server for the EEG-ADK Multi-Agent System.
+
+Wraps the existing LangGraph workflow with HTTP + WebSocket endpoints
+so the assistant-ui React frontend can drive the analysis pipeline.
+
+Usage:
+    uvicorn src.web.server:app --host 127.0.0.1 --port 8000
+
+The server binds to localhost only (no auth required).
+Supports one active run at a time (single-session design).
+"""
+
+import ast
+import asyncio
+import hmac
+import inspect
+import json
+import logging
+import os
+import shutil
+import sys
+import threading
+import uuid
+from datetime import datetime
+from enum import Enum
+from typing import Any, Literal, Optional
+from contextlib import asynccontextmanager
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field
+
+from src.graph.workflow import build_workflow, close_default_checkpointer
+from src.tools.metadata_extractor import metadata_extractor
+from src.utils.logging_config import setup_logging
+from src.utils.path_resolver import scan_non_bids_directory, to_container_data_path
+from src.web.finalize import (
+    finalize_run,
+    generate_run_summary,
+    build_fallback_summary,
+    split_report_sections,
+)
+from src.web.db import (
+    init_db,
+    insert_run,
+    update_run_status,
+    update_run_name,
+    update_run_summary,
+    resolve_run_id,
+    search_runs,
+    delete_run as delete_run_db,
+    prune_intermediate_checkpoints,
+    list_runs as list_runs_db,
+    get_run_by_id,
+    sync_past_runs,
+    mark_interrupted_runs,
+)
+from langchain_core.callbacks import BaseCallbackHandler
+
+class AgentProgressCallbackHandler(BaseCallbackHandler):
+    """
+    LangChain callback handler that intercepts tool starts/ends, LLM starts/ends,
+    and streams real-time status and artifact events back to the client.
+    """
+    def __init__(self, run_id: str, loop: asyncio.AbstractEventLoop, broadcast_func):
+        self.run_id = run_id
+        self.loop = loop
+        self.broadcast_func = broadcast_func
+        self.tool_inputs = {}
+        self.code_block_index = 0
+        self.plot_index = 0
+        self.saw_chain_events = False
+
+    def _broadcast(self, event: dict):
+        if self.loop.is_running():
+            asyncio.run_coroutine_threadsafe(self.broadcast_func(event), self.loop)
+
+    @staticmethod
+    def _parse_tool_input(input_str: Any) -> Any:
+        if isinstance(input_str, dict):
+            return input_str
+        if not isinstance(input_str, str):
+            return input_str
+        try:
+            return json.loads(input_str)
+        except Exception:
+            pass
+        try:
+            return ast.literal_eval(input_str)
+        except Exception:
+            return input_str
+
+    @staticmethod
+    def _parse_tool_output(output: Any) -> dict:
+        if isinstance(output, dict):
+            return output
+        raw = output.content if hasattr(output, "content") else output
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, list):
+            parts = []
+            for part in raw:
+                if isinstance(part, str):
+                    parts.append(part)
+                elif isinstance(part, dict) and "text" in part:
+                    parts.append(str(part["text"]))
+                else:
+                    parts.append(str(part))
+            raw = "".join(parts)
+        return json.loads(str(raw))
+
+    def on_llm_start(
+        self,
+        serialized: dict[str, Any],
+        prompts: list[str],
+        *,
+        run_id: uuid.UUID,
+        **kwargs: Any,
+    ) -> None:
+        phase_str = "executor"
+        global active_run
+        if active_run and active_run["run_id"] == self.run_id:
+            phase = active_run["phase"]
+            phase_str = phase.value if hasattr(phase, "value") else str(phase)
+
+        message = "🤖 AI is generating thoughts and code..."
+        if phase_str == "planner":
+            message = "🤖 Planner is generating the analysis plan..."
+        elif phase_str == "critic":
+            message = "🤖 Critic is reviewing the analysis..."
+
+        self._broadcast({
+            "type": "status",
+            "phase": phase_str,
+            "message": message,
+        })
+
+    def on_tool_start(
+        self,
+        serialized: dict[str, Any],
+        input_str: str,
+        *,
+        run_id: uuid.UUID,
+        **kwargs: Any,
+    ) -> None:
+        name = serialized.get("name", "") or kwargs.get("name", "")
+        raw_input = kwargs.get("inputs") if isinstance(kwargs.get("inputs"), dict) else input_str
+        self.tool_inputs[run_id] = (name, raw_input)
+        parsed_input = self._parse_tool_input(raw_input)
+
+        if name == "stateful_jupyter_exec":
+            msg = "💻 Running python analysis script in the Jupyter Sandbox..."
+        elif name == "scientific_rag":
+            query = parsed_input.get("query", input_str) if isinstance(parsed_input, dict) else input_str
+            msg = f"🔍 Searching offline Vector DB for: '{query}'..."
+        elif name == "web_search":
+            query = parsed_input.get("query", input_str) if isinstance(parsed_input, dict) else input_str
+            msg = f"🌐 Searching the web for: '{query}'..."
+        elif name == "metadata_extractor":
+            msg = "📋 Peeking into raw file headers to extract metadata..."
+        elif name == "bids_inspector":
+            msg = "📁 Inspecting BIDS dataset structure..."
+        elif name == "dataset_explorer":
+            msg = "📂 Exploring dataset directory..."
+        elif name == "read_reference_run_file":
+            msg = "📖 Reading reference run files for code consistency..."
+        else:
+            msg = f"Executing tool: {name}..."
+
+        phase_str = "executor"
+        global active_run
+        if active_run and active_run["run_id"] == self.run_id:
+            phase = active_run["phase"]
+            phase_str = phase.value if hasattr(phase, "value") else str(phase)
+
+        self._broadcast({
+            "type": "status",
+            "phase": phase_str,
+            "message": msg,
+        })
+
+    def on_tool_end(
+        self,
+        output: Any,
+        *,
+        run_id: uuid.UUID,
+        **kwargs: Any,
+    ) -> None:
+        tool_info = self.tool_inputs.pop(run_id, None)
+        if not tool_info:
+            return
+        name, input_str = tool_info
+
+        phase_str = "executor"
+        global active_run
+        if active_run and active_run["run_id"] == self.run_id:
+            phase = active_run["phase"]
+            phase_str = phase.value if hasattr(phase, "value") else str(phase)
+
+        if name == "stateful_jupyter_exec":
+            try:
+                res = self._parse_tool_output(output)
+                logs = res.get("logs", "")
+                error = res.get("error", False)
+                images = res.get("images", [])
+
+                parsed_input = self._parse_tool_input(input_str)
+                code = (
+                    parsed_input.get("code_string", input_str)
+                    if isinstance(parsed_input, dict)
+                    else str(input_str)
+                )
+
+                # Broadcast code block immediately
+                self._broadcast({
+                    "type": "code_block",
+                    "index": self.code_block_index,
+                    "code": code,
+                    "logs": logs,
+                    "error": error,
+                })
+                self.code_block_index += 1
+
+                # Broadcast plots immediately
+                for img in images:
+                    self._broadcast({
+                        "type": "plot",
+                        "index": self.plot_index,
+                        "base64": img,
+                    })
+                    self.plot_index += 1
+
+                self._broadcast({
+                    "type": "status",
+                    "phase": phase_str,
+                    "message": f"Finished executing code block. Success={not error}.",
+                })
+            except Exception as e:
+                logger.error("Callback failed parsing stateful_jupyter_exec output: %s", e)
+        elif name == "scientific_rag":
+            self._broadcast({
+                "type": "status",
+                "phase": phase_str,
+                "message": "🔍 Offline search completed.",
+            })
+        elif name == "web_search":
+            self._broadcast({
+                "type": "status",
+                "phase": phase_str,
+                "message": "🌐 Web search completed.",
+            })
+
+    def on_chain_start(
+        self,
+        serialized: dict[str, Any],
+        inputs: dict[str, Any],
+        *,
+        run_id: uuid.UUID,
+        **kwargs: Any,
+    ) -> None:
+        meta = kwargs.get("metadata") or {}
+        node_name = meta.get("langgraph_node") or (serialized or {}).get("name")
+        global active_run
+        if not active_run or active_run["run_id"] != self.run_id:
+            return
+        if node_name == "critic":
+            self.saw_chain_events = True
+            if active_run.get("phase") != RunPhase.REVIEWING:
+                active_run["phase"] = RunPhase.REVIEWING
+                self._broadcast({
+                    "type": "status",
+                    "phase": RunPhase.REVIEWING.value,
+                    "message": "🔍 Critic agent is reviewing the analysis and plots...",
+                })
+        elif node_name == "executor":
+            self.saw_chain_events = True
+            if active_run.get("phase") != RunPhase.EXECUTING:
+                active_run["phase"] = RunPhase.EXECUTING
+
+# ---------------------------------------------------------------------------
+# Initialization & Paths
+# ---------------------------------------------------------------------------
+
+load_dotenv(override=True)
+setup_logging()
+
+logger = logging.getLogger("eeg_agent.web")
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+_DEFAULT_DATA_DIR = os.path.abspath(os.path.join(PROJECT_ROOT, "data"))
+_INITIAL_DATA_DIR = os.path.abspath(os.environ.get("EEG_DATA_DIR") or _DEFAULT_DATA_DIR)
+DATA_DIR = _INITIAL_DATA_DIR
+OUTPUT_DIR = os.path.join(PROJECT_ROOT, "output")
+DB_PATH = os.path.join(PROJECT_ROOT, "logs", "checkpoints.sqlite")
+
+
+def _get_data_dir() -> str:
+    """Return the active data directory, honoring runtime EEG_DATA_DIR updates or test patches."""
+    if DATA_DIR != _INITIAL_DATA_DIR:
+        return os.path.abspath(DATA_DIR)
+    env_dir = os.environ.get("EEG_DATA_DIR")
+    return os.path.abspath(env_dir) if env_dir else _DEFAULT_DATA_DIR
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Initialize database schema, synchronize past runs, and reconcile interrupted runs on startup
+    init_db(DB_PATH)
+    sync_past_runs(DB_PATH, OUTPUT_DIR)
+    mark_interrupted_runs(DB_PATH)
+    try:
+        yield
+    finally:
+        close_default_checkpointer()
+
+app = FastAPI(
+    title="EEG-ADK Web Bridge",
+    description="Bridge server connecting the assistant-ui frontend to the EEG multi-agent graph.",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+
+def _get_cors_origins() -> list[str]:
+    """Return allowed CORS origins from CORS_ORIGINS env var or localhost defaults."""
+    raw = os.environ.get("CORS_ORIGINS", "")
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    return origins or ["http://localhost:3000", "http://127.0.0.1:3000"]
+
+
+# CORS: allow the Next.js UI (configurable via CORS_ORIGINS for LAN/custom hosts)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_get_cors_origins(),
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# EEG file extensions we surface in the browser
+EEG_EXTENSIONS = {".fif", ".set", ".edf", ".bdf", ".vhdr"}
+MAX_EVENT_LOG_PLOT_BYTES = 32 * 1024 * 1024
+
+
+# ---------------------------------------------------------------------------
+# Single-session state
+# ---------------------------------------------------------------------------
+
+active_run: Optional[dict] = None  # Holds run metadata while a graph is executing
+_active_run_lock = asyncio.Lock()
+
+
+def _prepare_run_kernel() -> None:
+    """Reset any cached Jupyter kernel before Phase 3 so runs do not share RAM state."""
+    from src import config as app_config
+
+    if app_config.is_testing:
+        return
+    try:
+        from src.tools.jupyter_exec import reset_run_kernel
+
+        reset_run_kernel()
+    except Exception as e:
+        logger.debug("Skipping sandbox kernel reset: %s", e)
+
+
+def _cleanup_sandbox_kernel(interrupt: bool = False) -> None:
+    """Best-effort interrupt and deletion of the active Jupyter kernel."""
+    from src import config as app_config
+
+    if app_config.is_testing:
+        return
+    try:
+        from src.tools.jupyter_exec import delete_kernel, interrupt_kernel
+
+        if interrupt:
+            interrupt_kernel()
+        delete_kernel()
+    except Exception as e:
+        logger.debug("Skipping sandbox kernel cleanup: %s", e)
+
+
+class RunPhase(str, Enum):
+    INGEST = "ingest"
+    PLANNING = "planner"
+    AWAITING_HITL = "awaiting_hitl"
+    EXECUTING = "executor"
+    REVIEWING = "critic"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+# ---------------------------------------------------------------------------
+# Pydantic models
+# ---------------------------------------------------------------------------
+
+
+class CreateRunRequest(BaseModel):
+    data_path: str = Field(
+        ..., description="Path relative to the data/ directory (e.g. 'sample.fif')"
+    )
+    directive: str = Field(
+        ..., description="High-level analysis directive"
+    )
+    reference_run_id: Optional[str] = Field(
+        None, description="Thread ID or run name of a past run to use as reference"
+    )
+    name: Optional[str] = Field(
+        None, description="Optional human-readable name for the run"
+    )
+
+
+class CreateRunResponse(BaseModel):
+    run_id: str
+    data_path: str
+    container_data_path: str
+    is_bids: bool
+    name: Optional[str] = None
+
+
+class UpdateRunRequest(BaseModel):
+    name: Optional[str] = Field(None, description="New name for the run (or empty/null to clear)")
+
+
+class HitlDecisionRequest(BaseModel):
+    decision: Literal["approve", "reject"]
+    feedback: Optional[str] = None
+
+
+class RunSummary(BaseModel):
+    run_id: str
+    timestamp: str
+    directive: str
+    is_approved: Optional[bool] = None
+    name: Optional[str] = None
+    summary: Optional[str] = None
+
+
+class FileTreeNode(BaseModel):
+    name: str
+    path: str  # relative to data/
+    type: str  # "file" or "directory"
+    size: Optional[int] = None  # bytes, for files
+    is_bids: bool = False
+    children: Optional[list] = None  # for directories
+
+
+# ---------------------------------------------------------------------------
+# Helper functions
+# ---------------------------------------------------------------------------
+
+
+def _build_file_tree(base_path: str, rel_prefix: str = "") -> list[dict]:
+    """Recursively build a file tree from base_path, filtering to EEG-relevant items."""
+    entries = []
+    try:
+        items = sorted(os.listdir(base_path))
+    except PermissionError:
+        return entries
+
+    for item in items:
+        # Skip hidden files/dirs
+        if item.startswith("."):
+            continue
+
+        full_path = os.path.join(base_path, item)
+        rel_path = os.path.join(rel_prefix, item) if rel_prefix else item
+
+        if os.path.isdir(full_path):
+            children = _build_file_tree(full_path, rel_path)
+            # Check BIDS markers
+            is_bids = os.path.exists(
+                os.path.join(full_path, "dataset_description.json")
+            ) or any(
+                d.startswith("sub-")
+                for d in os.listdir(full_path)
+                if os.path.isdir(os.path.join(full_path, d))
+            )
+            entries.append(
+                {
+                    "name": item,
+                    "path": rel_path,
+                    "type": "directory",
+                    "is_bids": is_bids,
+                    "children": children,
+                }
+            )
+        elif os.path.isfile(full_path):
+            _, ext = os.path.splitext(item)
+            if ext.lower() in EEG_EXTENSIONS:
+                entries.append(
+                    {
+                        "name": item,
+                        "path": rel_path,
+                        "type": "file",
+                        "size": os.path.getsize(full_path),
+                    }
+                )
+
+    return entries
+
+
+def _resolve_safe_data_path(rel_path: str) -> str:
+    """Resolve a data path relative to data directory, blocking traversal and symlink escapes."""
+    if not rel_path or os.path.isabs(rel_path):
+        raise HTTPException(status_code=400, detail="Data path escapes the data directory.")
+    real_data_dir = os.path.realpath(_get_data_dir())
+    real_target = os.path.realpath(os.path.abspath(os.path.join(real_data_dir, rel_path)))
+    try:
+        contained = os.path.commonpath([real_data_dir, real_target]) == real_data_dir
+    except ValueError:
+        contained = False
+    if not contained:
+        raise HTTPException(status_code=400, detail="Data path escapes the data directory.")
+    return real_target
+
+
+def _resolve_safe_run_dir(resolved_id: str) -> str:
+    """Resolve a run output directory under OUTPUT_DIR, blocking traversal and escapes."""
+    if not resolved_id or resolved_id in {".", ".."}:
+        raise HTTPException(status_code=400, detail="Invalid run ID.")
+    real_output_dir = os.path.realpath(os.path.abspath(OUTPUT_DIR))
+    real_target = os.path.realpath(os.path.abspath(os.path.join(real_output_dir, resolved_id)))
+    try:
+        contained = os.path.commonpath([real_output_dir, real_target]) == real_output_dir
+    except ValueError:
+        contained = False
+    if not contained or real_target == real_output_dir:
+        raise HTTPException(status_code=400, detail="Invalid run ID.")
+    return real_target
+
+
+def _load_reference_memory(ref_run_id: str) -> Optional[dict]:
+    """Load run_memory.json for a previous run (accepts run_id or run name), or None if not found."""
+    resolved_id = resolve_run_id(DB_PATH, ref_run_id) or ref_run_id
+    output_root = os.path.realpath(os.path.abspath(OUTPUT_DIR))
+    ref_dir = os.path.realpath(os.path.abspath(os.path.join(output_root, resolved_id)))
+    if os.path.commonpath([output_root, ref_dir]) != output_root or ref_dir == output_root:
+        return None
+    ref_memory_path = os.path.join(ref_dir, "run_memory.json")
+    if not os.path.exists(ref_memory_path):
+        return None
+    with open(ref_memory_path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _update_run_memory_fields(run_id: str, updates: dict) -> None:
+    """Update fields inside output/{run_id}/run_memory.json if it exists."""
+    output_root = os.path.realpath(os.path.abspath(OUTPUT_DIR))
+    run_dir = os.path.realpath(os.path.abspath(os.path.join(output_root, run_id)))
+    if os.path.commonpath([output_root, run_dir]) != output_root or run_dir == output_root:
+        return
+    memory_path = os.path.join(run_dir, "run_memory.json")
+    if not os.path.exists(memory_path):
+        return
+    try:
+        with open(memory_path, "r", encoding="utf-8") as f:
+            mem = json.load(f)
+        mem.update(updates)
+        tmp_path = memory_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(mem, f, indent=2)
+        os.replace(tmp_path, memory_path)
+    except Exception as e:
+        logger.warning("Failed to update run_memory.json for %s: %s", run_id, e)
+
+
+def _detect_is_bids(data_path: str) -> bool:
+    """Fast check to see if a directory matches BIDS format, without loading any files."""
+    if os.path.isdir(data_path):
+        desc_exists = os.path.exists(
+            os.path.join(data_path, "dataset_description.json")
+        )
+        try:
+            has_sub_dirs = any(
+                d.startswith("sub-")
+                for d in os.listdir(data_path)
+                if os.path.isdir(os.path.join(data_path, d))
+            )
+        except OSError:
+            has_sub_dirs = False
+        return desc_exists or has_sub_dirs
+    return False
+
+
+def _extract_metadata(data_path: str, container_data_path: str) -> tuple[str, bool]:
+    """
+    Extract metadata from the data path, mirroring main.py's pre-flight logic.
+    Returns (raw_metadata_json_string, is_bids).
+    """
+    is_bids = False
+
+    if os.path.isdir(data_path):
+        desc_exists = os.path.exists(
+            os.path.join(data_path, "dataset_description.json")
+        )
+        has_sub_dirs = any(
+            d.startswith("sub-")
+            for d in os.listdir(data_path)
+            if os.path.isdir(os.path.join(data_path, d))
+        )
+        if desc_exists or has_sub_dirs:
+            is_bids = True
+
+    if is_bids:
+        logger.info("BIDS dataset detected at %s. Invoking bids_inspector...", data_path)
+        from src.tools.bids_inspector import bids_inspector
+
+        raw_metadata = bids_inspector.invoke({"bids_root": data_path})
+    elif os.path.isdir(data_path):
+        logger.info("Directory detected at %s. Scanning contents recursively...", data_path)
+        raw_metadata = scan_non_bids_directory(
+            data_path,
+            container_data_path,
+            extractor=metadata_extractor,
+            data_dir=_get_data_dir(),
+        )
+    else:
+        logger.info("Extracting metadata for %s...", data_path)
+        raw_metadata = metadata_extractor.invoke({"file_path": data_path})
+
+    return raw_metadata, is_bids
+
+
+# ---------------------------------------------------------------------------
+# REST Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/data/browse")
+async def browse_data():
+    """Return a recursive directory tree of the data/ directory."""
+    data_dir = _get_data_dir()
+    await asyncio.to_thread(os.makedirs, data_dir, exist_ok=True)
+    tree = await asyncio.to_thread(_build_file_tree, data_dir)
+    return JSONResponse(content={"data_dir": "/mnt/data", "tree": tree})
+
+
+@app.get("/api/config/auth")
+async def get_auth_config():
+    """Return lightweight auth configuration flags for the UI."""
+    admin_key = os.environ.get("ADMIN_API_KEY", "").strip()
+    return JSONResponse(content={"delete_requires_admin_key": bool(admin_key)})
+
+
+@app.get("/api/runs")
+async def list_runs(
+    q: Optional[str] = Query(None, description="Search query across run name, id, directive, summary, and data path"),
+    status: Optional[str] = Query(None, description="Optional run status filter"),
+    approved_only: bool = Query(False, description="Only return critic-approved runs"),
+):
+    """List and search past completed and active runs from the SQLite database."""
+    if q is None and status is None and not approved_only:
+        runs = await asyncio.to_thread(list_runs_db, DB_PATH)
+    else:
+        runs = await asyncio.to_thread(
+            search_runs, DB_PATH, q=q, status=status, approved_only=approved_only
+        )
+    return JSONResponse(content={"runs": runs})
+
+
+def _append_bounded_event_log(event_log: list[dict], payload: dict) -> None:
+    """Append an event to `event_log`, capping cached Base64 plot memory."""
+    if payload.get("type") == "plot" and isinstance(payload.get("base64"), str):
+        new_bytes = len(payload["base64"])
+        if new_bytes > MAX_EVENT_LOG_PLOT_BYTES:
+            return
+        plot_indices = [
+            idx
+            for idx, ev in enumerate(event_log)
+            if ev.get("type") == "plot" and isinstance(ev.get("base64"), str)
+        ]
+        total_plot_bytes = sum(len(event_log[idx]["base64"]) for idx in plot_indices)
+        removed = 0
+        for idx in plot_indices:
+            if total_plot_bytes + new_bytes <= MAX_EVENT_LOG_PLOT_BYTES:
+                break
+            popped = event_log.pop(idx - removed)
+            total_plot_bytes -= len(popped["base64"])
+            removed += 1
+    event_log.append(payload)
+
+
+async def _broadcast_to_run(run: dict, event: dict) -> None:
+    """Append a sequenced event to `run["event_log"]` and fan out to connected WebSockets."""
+    lock = run.setdefault("event_lock", asyncio.Lock())
+    async with lock:
+        seq = run.get("event_seq", 0) + 1
+        run["event_seq"] = seq
+        payload = {**event, "seq": seq}
+        _append_bounded_event_log(run.setdefault("event_log", []), payload)
+        sockets = run.setdefault("websockets", set())
+        disconnected = set()
+        for ws in list(sockets):
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                disconnected.add(ws)
+        sockets -= disconnected
+
+
+async def _close_run_websockets(run: dict, code: int = 1000) -> None:
+    """Close all WebSocket observers attached to `run`."""
+    sockets = run.setdefault("websockets", set())
+    for ws in list(sockets):
+        try:
+            res = ws.close(code=code)
+            if inspect.isawaitable(res):
+                await res
+        except Exception:
+            pass
+    sockets.clear()
+
+
+async def _cancel_active_run(run_id: str, reason: str = "Run cancelled by user.") -> Optional[str]:
+    """Cancel the active run (accepts run_id or run name), notify observers, and clear lock."""
+    global active_run
+    resolved_id = resolve_run_id(DB_PATH, run_id) or run_id
+    if not active_run or active_run["run_id"] != resolved_id:
+        return None
+
+    run = active_run
+    run["phase"] = RunPhase.FAILED
+    run["cancelled"] = True
+    cancel_ev = run.get("cancel_event")
+    if cancel_ev is not None:
+        cancel_ev.set()
+    await _broadcast_to_run(
+        run,
+        {"type": "cancelled", "thread_id": resolved_id, "message": reason},
+    )
+    await _close_run_websockets(run, code=1000)
+    if run.get("task"):
+        run["task"].cancel()
+    active_run = None
+    update_run_status(DB_PATH, resolved_id, RunPhase.FAILED.value, failure_reason="cancelled")
+    try:
+        asyncio.get_running_loop().create_task(asyncio.to_thread(_cleanup_sandbox_kernel, True))
+    except RuntimeError:
+        pass
+    return resolved_id
+
+
+async def run_execution_loop(run_id: str):
+    """
+    Background execution loop for the LangGraph workflow.
+    Emits events to all connected observers via registered websockets
+    and preserves event history in an in-memory event log.
+    """
+    global active_run
+    run = active_run
+    if not run or run["run_id"] != run_id:
+        return
+
+    entered_phase_3 = False
+
+    async def broadcast_event(event: dict):
+        if not active_run or active_run["run_id"] != run_id:
+            return
+        await _broadcast_to_run(run, event)
+
+    try:
+        # --- Phase 0: Metadata Ingestion ---
+        await broadcast_event(
+            {
+                "type": "status",
+                "phase": "ingest",
+                "message": "Initializing session and scanning files...",
+            }
+        )
+
+        try:
+            logger.info("Run %s: Asynchronously extracting metadata for %s...", run_id, run["data_path"])
+            raw_metadata, _ = await asyncio.to_thread(
+                _extract_metadata, run["data_path"], run["container_data_path"]
+            )
+            run["initial_state"]["raw_metadata"] = raw_metadata
+        except Exception as e:
+            logger.error("Metadata extraction failed for run %s: %s", run_id, e)
+            update_run_status(
+                DB_PATH,
+                run_id,
+                RunPhase.FAILED.value,
+                failure_reason=f"error: {str(e)}",
+            )
+            await broadcast_event(
+                {
+                    "type": "error",
+                    "message": f"Metadata extraction failed: {str(e)}",
+                }
+            )
+            if active_run and active_run["run_id"] == run_id:
+                active_run = None
+            return
+
+        # Build the graph
+        logger.info("Building workflow for run %s in background...", run_id)
+        graph_app = build_workflow(db_path=DB_PATH)
+        loop = asyncio.get_running_loop()
+        cb = AgentProgressCallbackHandler(run_id, loop, broadcast_event)
+        config = {
+            "configurable": {"thread_id": run_id},
+            "callbacks": [cb]
+        }
+        run["graph_app"] = graph_app
+        run["graph_config"] = config
+
+        # --- Phase 1 & 2: Planning and HITL Revision Loop ---
+        is_first_planning = True
+        while True:
+            if is_first_planning:
+                await broadcast_event(
+                    {
+                        "type": "status",
+                        "phase": "planner",
+                        "message": "Planner agent is generating the analysis plan...",
+                    }
+                )
+            run["phase"] = RunPhase.PLANNING
+            update_run_status(DB_PATH, run_id, RunPhase.PLANNING.value)
+
+            # Run the graph until it hits the interrupt_before=["approval_gate"]
+            # First run: start from initial_state. Subsequent runs (loops): resume execution by passing None
+            initial_val = run["initial_state"] if is_first_planning else None
+            await asyncio.to_thread(
+                _run_graph_phase_1, graph_app, initial_val, config
+            )
+            is_first_planning = False
+
+            # Read the state after planner completes
+            state_after_plan = graph_app.get_state(config)
+            plan_text = state_after_plan.values.get("analysis_plan", "")
+
+            await broadcast_event({"type": "plan_ready", "plan": plan_text})
+
+            # --- Phase 2: HITL — wait for user decision ---
+            run["phase"] = RunPhase.AWAITING_HITL
+            update_run_status(DB_PATH, run_id, RunPhase.AWAITING_HITL.value)
+            await broadcast_event({"type": "hitl_required", "plan": plan_text})
+
+            # Wait for the HITL event to be set (triggered from WS client or REST call)
+            run["hitl_event"].clear()
+            await run["hitl_event"].wait()
+
+            # Check if cancelled while waiting
+            if not active_run or active_run["run_id"] != run_id:
+                logger.info("Run %s: Execution aborted during HITL wait.", run_id)
+                return
+
+            hitl_decision = run["hitl_decision"]
+            if hitl_decision is None:
+                # Client cancelled or disconnected
+                logger.info("Run %s: HITL cancelled by client.", run_id)
+                run["phase"] = RunPhase.FAILED
+                run["cancelled"] = True
+                update_run_status(DB_PATH, run_id, RunPhase.FAILED.value, failure_reason="cancelled")
+                await broadcast_event(
+                    {"type": "cancelled", "thread_id": run_id, "message": "Run cancelled."}
+                )
+                return
+
+            if hitl_decision.get("decision") == "reject":
+                run["phase"] = RunPhase.FAILED
+                run["plan_rejected"] = True
+                update_run_status(
+                    DB_PATH,
+                    run_id,
+                    RunPhase.FAILED.value,
+                    is_approved=False,
+                    failure_reason="plan_rejected",
+                )
+                await broadcast_event(
+                    {
+                        "type": "rejected",
+                        "thread_id": run_id,
+                        "message": "Plan rejected by user.",
+                    }
+                )
+                return
+
+            # If user provided feedback, loop back to the Planner agent
+            feedback = (hitl_decision.get("feedback") or "").strip()
+            if feedback:
+                logger.info("User requested changes on plan. Routing back to planner node.")
+                graph_app.update_state(
+                    {"configurable": {"thread_id": run_id}},
+                    {
+                        "plan_approved": False,
+                        "planner_feedback": feedback,
+                    },
+                )
+                update_run_status(DB_PATH, run_id, RunPhase.PLANNING.value)
+                await broadcast_event(
+                    {
+                        "type": "status",
+                        "phase": "planner",
+                        "message": f"Planner agent is revising the plan based on feedback: {feedback}...",
+                    }
+                )
+                continue
+            else:
+                logger.info("Plan approved by user. Proceeding to code execution.")
+                graph_app.update_state(
+                    {"configurable": {"thread_id": run_id}},
+                    {
+                        "plan_approved": True,
+                        "planner_feedback": "",
+                    },
+                )
+                update_run_status(DB_PATH, run_id, RunPhase.EXECUTING.value)
+                break
+
+        # Ensure the per-run sandbox output directory exists and kernel is fresh before Phase 3 execution
+        os.makedirs(os.path.join(OUTPUT_DIR, run_id), exist_ok=True)
+        await asyncio.to_thread(_prepare_run_kernel)
+        entered_phase_3 = True
+
+        # --- Phase 3: Executor → Critic loop (streamed live) ---
+        await broadcast_event(
+            {
+                "type": "status",
+                "phase": "executor",
+                "message": "Executor agent is running code in the sandbox...",
+            }
+        )
+        run["phase"] = RunPhase.EXECUTING
+        update_run_status(DB_PATH, run_id, RunPhase.EXECUTING.value)
+
+        phase2_queue: asyncio.Queue = asyncio.Queue()
+        phase2_done = object()
+        critic_attempt = 0
+
+        def on_phase2_event(node_name: str, node_data: dict) -> None:
+            if loop.is_running():
+                loop.call_soon_threadsafe(phase2_queue.put_nowait, (node_name, node_data))
+
+        def invoke_phase2() -> list[tuple[str, dict]]:
+            try:
+                sig = inspect.signature(_run_graph_phase_2)
+                kwargs: dict[str, Any] = {}
+                if "on_event" in sig.parameters:
+                    kwargs["on_event"] = on_phase2_event
+                if "cancel_event" in sig.parameters:
+                    kwargs["cancel_event"] = run.get("cancel_event")
+                return _run_graph_phase_2(graph_app, config, **kwargs)
+            finally:
+                if loop.is_running():
+                    loop.call_soon_threadsafe(phase2_queue.put_nowait, phase2_done)
+
+        async def handle_phase2_node(node_name: str, node_data: dict) -> bool:
+            nonlocal critic_attempt
+            if not active_run or active_run["run_id"] != run_id:
+                logger.info("Run %s: Execution cancelled during executor/critic loop.", run_id)
+                return False
+
+            if node_name == "executor":
+                if not cb.saw_chain_events:
+                    run["phase"] = RunPhase.EXECUTING
+                update_run_status(DB_PATH, run_id, RunPhase.EXECUTING.value)
+                code_blocks = node_data.get("executed_code_blocks", [])
+                plots = node_data.get("generated_plots", [])
+
+                # Only emit executor blocks/plots as fallback if callbacks didn't stream them live
+                if cb.code_block_index == 0:
+                    for block in code_blocks:
+                        await broadcast_event(
+                            {
+                                "type": "code_block",
+                                "index": cb.code_block_index,
+                                "code": block.get("code", ""),
+                                "logs": block.get("logs", ""),
+                                "error": block.get("error", False),
+                            }
+                        )
+                        cb.code_block_index += 1
+
+                if cb.plot_index == 0:
+                    for b64 in plots:
+                        await broadcast_event(
+                            {"type": "plot", "index": cb.plot_index, "base64": b64}
+                        )
+                        cb.plot_index += 1
+
+                await broadcast_event(
+                    {
+                        "type": "status",
+                        "phase": "executor",
+                        "message": f"Executed {len(code_blocks)} code block(s), generated {len(plots)} plot(s).",
+                    }
+                )
+
+            elif node_name == "critic":
+                critic_attempt += 1
+                feedback_text = node_data.get("critic_feedback", "")
+                is_approved = node_data.get("is_approved", False)
+                if not cb.saw_chain_events:
+                    run["phase"] = RunPhase.REVIEWING
+                update_run_status(DB_PATH, run_id, RunPhase.REVIEWING.value, is_approved=is_approved)
+
+                await broadcast_event(
+                    {
+                        "type": "critic_verdict",
+                        "attempt": critic_attempt,
+                        "approved": is_approved,
+                        "feedback": feedback_text,
+                    }
+                )
+
+                if not is_approved:
+                    if not cb.saw_chain_events:
+                        run["phase"] = RunPhase.EXECUTING
+                    await broadcast_event(
+                        {
+                            "type": "status",
+                            "phase": "executor",
+                            "message": "Critic rejected. Executor is retrying...",
+                        }
+                    )
+
+            return True
+
+        phase2_task = asyncio.create_task(asyncio.to_thread(invoke_phase2))
+        streamed_count = 0
+        try:
+            while True:
+                item = await phase2_queue.get()
+                if item is phase2_done:
+                    break
+                streamed_count += 1
+                node_name, node_data = item
+                if not await handle_phase2_node(node_name, node_data):
+                    phase2_task.cancel()
+                    return
+            returned_events = await phase2_task
+        except asyncio.CancelledError:
+            phase2_task.cancel()
+            raise
+
+        # Fallback if _run_graph_phase_2 didn't invoke on_event (e.g. legacy 2-arg mock)
+        if streamed_count == 0 and returned_events:
+            for node_name, node_data in returned_events:
+                if not await handle_phase2_node(node_name, node_data):
+                    return
+
+        # --- Phase 4: Finalize ---
+        run["phase"] = RunPhase.COMPLETED
+        update_run_status(DB_PATH, run_id, RunPhase.COMPLETED.value)
+        await broadcast_event(
+            {
+                "type": "status",
+                "phase": "completed",
+                "message": "Generating output artifacts...",
+            }
+        )
+
+        result = await asyncio.to_thread(
+            finalize_run,
+            graph_app,
+            config,
+            run_id,
+            run["directive"],
+            OUTPUT_DIR,
+            run.get("name"),
+        )
+        await asyncio.to_thread(prune_intermediate_checkpoints, DB_PATH, run_id)
+        update_run_status(DB_PATH, run_id, RunPhase.COMPLETED.value, is_approved=result.get("is_approved"))
+
+        if result.get("summary"):
+            update_run_summary(DB_PATH, run_id, result["summary"])
+
+        await broadcast_event(
+            {
+                "type": "completed",
+                "thread_id": run_id,
+                "summary": result.get("summary"),
+                "artifacts": {
+                    "report": "final_report.md" if result.get("report_path") else None,
+                    "pipeline": "analysis_pipeline.py" if result.get("pipeline_path") else None,
+                    "plots": result.get("plot_files", []),
+                },
+            }
+        )
+
+        logger.info("Run %s completed successfully.", run_id)
+
+    except asyncio.CancelledError:
+        logger.warning("Run %s background task was cancelled.", run_id)
+        update_run_status(DB_PATH, run_id, RunPhase.FAILED.value, failure_reason="cancelled")
+        if not run.get("cancelled"):
+            try:
+                await broadcast_event(
+                    {"type": "cancelled", "thread_id": run_id, "message": "Run execution cancelled."}
+                )
+            except Exception:
+                pass
+    except Exception as e:
+        logger.error("Run %s failed: %s", run_id, e, exc_info=True)
+        run["error"] = str(e)
+        update_run_status(
+            DB_PATH,
+            run_id,
+            RunPhase.FAILED.value,
+            failure_reason=f"error: {str(e)}",
+        )
+        try:
+            await broadcast_event({"type": "error", "message": str(e)})
+        except Exception:
+            pass
+    finally:
+        if entered_phase_3:
+            try:
+                await asyncio.to_thread(_cleanup_sandbox_kernel, bool(run.get("cancelled")))
+            except Exception:
+                pass
+        try:
+            await _close_run_websockets(run, code=1000)
+        except Exception:
+            pass
+        # Clear active run lock if this run is still the active one
+        if active_run and active_run["run_id"] == run_id:
+            active_run = None
+
+
+@app.post("/api/runs", response_model=CreateRunResponse)
+async def create_run(req: CreateRunRequest):
+    """
+    Create a new analysis run.
+
+    Validates the data path, extracts metadata, and prepares the initial state.
+    Starts the graph execution inside a managed background asyncio Task.
+    Returns 409 if a run is already active.
+    """
+    global active_run
+
+    async with _active_run_lock:
+        if active_run is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A run is already active: {active_run['run_id']}. "
+                "Wait for it to complete or cancel it.",
+            )
+
+        # Security: resolve and ensure data_path stays strictly inside DATA_DIR
+        data_path = _resolve_safe_data_path(req.data_path)
+
+        if not os.path.exists(data_path):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Path does not exist: {req.data_path}",
+            )
+
+        # Container-side path mapping (for Docker sandbox)
+        container_data_path = to_container_data_path(data_path, data_dir=_get_data_dir())
+
+        # Fast check BIDS status instantly
+        is_bids = _detect_is_bids(data_path)
+
+        # Validate optional run name uniqueness
+        clean_name = req.name.strip() if isinstance(req.name, str) and req.name.strip() else None
+        if clean_name and resolve_run_id(DB_PATH, clean_name):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Run name '{clean_name}' is already in use.",
+            )
+
+        # Load reference run memory if provided (supports run_id or run name)
+        reference_run_memory = None
+        if req.reference_run_id:
+            reference_run_memory = _load_reference_memory(req.reference_run_id)
+            if reference_run_memory is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Reference run '{req.reference_run_id}' not found or has no run_memory.json.",
+                )
+
+        # Generate thread ID
+        run_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        run_uuid = str(uuid.uuid4())[:8]
+        thread_id = f"run_{run_timestamp}_{run_uuid}"
+
+        # Prepare initial graph state (without metadata initially)
+        initial_state = {
+            "user_directive": req.directive,
+            "data_path": container_data_path,
+            "raw_metadata": "",
+            "reference_run": reference_run_memory,
+            "analysis_plan": "",
+            "execution_logs": [],
+            "generated_plots": [],
+            "error_count": 0,
+            "retry_count": 0,
+            "critic_feedback": "",
+            "is_approved": False,
+            "plan_approved": False,
+            "planner_feedback": "",
+            "rag_history": [],
+            "executed_code_blocks": [],
+        }
+
+        # Register the active run under INGEST phase
+        active_run = {
+            "run_id": thread_id,
+            "name": clean_name,
+            "directive": req.directive,
+            "data_path": data_path,
+            "container_data_path": container_data_path,
+            "is_bids": is_bids,
+            "initial_state": initial_state,
+            "phase": RunPhase.INGEST,
+            "graph_app": None,
+            "graph_config": None,
+            # Background task coordination
+            "task": None,
+            "event_log": [],
+            "event_lock": asyncio.Lock(),
+            "event_seq": 0,
+            "websockets": set(),
+            "hitl_event": asyncio.Event(),
+            "hitl_decision": None,
+            "cancel_event": threading.Event(),
+            "plan_rejected": False,
+            "cancelled": False,
+            "error": None,
+        }
+
+        # Insert into SQLite database index
+        insert_run(
+            db_path=DB_PATH,
+            run_id=thread_id,
+            timestamp=datetime.now().isoformat(),
+            directive=req.directive,
+            status=RunPhase.INGEST.value,
+            is_approved=None,
+            data_path=container_data_path,
+            name=clean_name,
+        )
+
+        # Spawn background task
+        task = asyncio.create_task(run_execution_loop(thread_id))
+        active_run["task"] = task
+
+        logger.info("Created and started run %s in ingest phase for data path: %s", thread_id, req.data_path)
+
+        return CreateRunResponse(
+            run_id=thread_id,
+            data_path=req.data_path,
+            container_data_path=container_data_path,
+            is_bids=is_bids,
+            name=clean_name,
+        )
+
+
+@app.patch("/api/runs/{run_id}")
+async def rename_run(run_id: str, req: UpdateRunRequest):
+    """Assign or update a human-readable name for a run."""
+    resolved_id = await asyncio.to_thread(resolve_run_id, DB_PATH, run_id) or run_id
+    run_record = await asyncio.to_thread(get_run_by_id, DB_PATH, resolved_id)
+    if not run_record and not (active_run and active_run["run_id"] == resolved_id):
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+
+    clean_name = req.name.strip() if isinstance(req.name, str) and req.name.strip() else None
+    try:
+        updated = await asyncio.to_thread(update_run_name, DB_PATH, resolved_id, clean_name)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+    if not updated and not (active_run and active_run["run_id"] == resolved_id):
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+
+    if active_run and active_run["run_id"] == resolved_id:
+        active_run["name"] = clean_name
+
+    await asyncio.to_thread(_update_run_memory_fields, resolved_id, {"name": clean_name})
+    return JSONResponse(content={"run_id": resolved_id, "name": clean_name})
+
+
+def _hydrate_non_active_run_state(resolved_id: str, run_dir: str) -> Optional[dict]:
+    """Hydrate state payload for a completed or failed run synchronously (run in worker thread)."""
+    run_record = get_run_by_id(DB_PATH, resolved_id)
+
+    memory_path = os.path.join(run_dir, "run_memory.json")
+    if os.path.exists(memory_path):
+        import base64
+
+        with open(memory_path, "r", encoding="utf-8") as f:
+            memory = json.load(f)
+
+        state_values = {}
+        try:
+            graph_app = build_workflow(db_path=DB_PATH)
+            config = {"configurable": {"thread_id": resolved_id}}
+            state = graph_app.get_state(config)
+            if state and state.values:
+                state_values = {
+                    k: v
+                    for k, v in state.values.items()
+                    if k not in ("reference_run",)
+                }
+        except Exception as e:
+            logger.error("Failed to retrieve completed run state from DB for run %s: %s", resolved_id, e)
+
+        if not state_values:
+            plots = []
+            artifacts = memory.get("artifacts", {})
+            plot_paths = artifacts.get("plots", [])
+            real_run_dir = os.path.realpath(os.path.abspath(run_dir))
+            real_output_dir = os.path.realpath(os.path.abspath(OUTPUT_DIR))
+            for p in plot_paths:
+                if not isinstance(p, str) or not p.strip() or os.path.isabs(p):
+                    logger.warning("Skipping disallowed fallback plot path in %s: %r", resolved_id, p)
+                    continue
+                norm_p = p.replace("\\", "/")
+                if norm_p.startswith("output/"):
+                    candidate = os.path.join(real_output_dir, norm_p[len("output/"):])
+                else:
+                    candidate = os.path.join(real_run_dir, norm_p)
+                full_p = os.path.realpath(os.path.abspath(candidate))
+                try:
+                    in_run_dir = os.path.commonpath([real_run_dir, full_p]) == real_run_dir and full_p != real_run_dir
+                except ValueError:
+                    in_run_dir = False
+                if not in_run_dir:
+                    logger.warning("Blocked out-of-bounds fallback plot path in %s: %s", resolved_id, p)
+                    continue
+                if os.path.isfile(full_p):
+                    try:
+                        with open(full_p, "rb") as f_img:
+                            plots.append(base64.b64encode(f_img.read()).decode("utf-8"))
+                    except Exception:
+                        pass
+
+            code_blocks = []
+            pipeline_path = os.path.join(run_dir, "analysis_pipeline.py")
+            if os.path.exists(pipeline_path):
+                try:
+                    with open(pipeline_path, "r", encoding="utf-8") as f_py:
+                        code_blocks.append({
+                            "code": f_py.read(),
+                            "logs": "Pipeline compiled successfully.",
+                            "error": False
+                        })
+                except Exception:
+                    pass
+
+            state_values = {
+                "user_directive": memory.get("user_directive", ""),
+                "data_path": memory.get("data_path", ""),
+                "raw_metadata": json.dumps(memory.get("raw_metadata", {})),
+                "analysis_plan": memory.get("analysis_plan", ""),
+                "is_approved": memory.get("is_approved", False),
+                "critic_feedback": memory.get("critic_feedback", ""),
+                "generated_plots": plots,
+                "executed_code_blocks": code_blocks,
+            }
+
+        run_name = (run_record or {}).get("name") or memory.get("name")
+        run_summary = (run_record or {}).get("summary") or memory.get("summary")
+        if not run_summary:
+            code_count = len([b for b in state_values.get("executed_code_blocks", []) if not b.get("error")])
+            plot_count = len(state_values.get("generated_plots", []))
+            run_summary = build_fallback_summary(
+                directive=memory.get("user_directive", ""),
+                data_path=memory.get("data_path", ""),
+                is_approved=memory.get("is_approved"),
+                code_count=code_count,
+                plot_count=plot_count,
+                critic_feedback=memory.get("critic_feedback", ""),
+            )
+
+        return {
+            "run_id": resolved_id,
+            "name": run_name,
+            "summary": run_summary,
+            "phase": RunPhase.COMPLETED,
+            "memory": memory,
+            "state": state_values,
+        }
+
+    if run_record:
+        state_values: dict[str, Any] = {}
+        try:
+            graph_app = build_workflow(db_path=DB_PATH)
+            config = {"configurable": {"thread_id": resolved_id}}
+            state = graph_app.get_state(config)
+            if state and state.values:
+                state_values = {
+                    k: v
+                    for k, v in state.values.items()
+                    if k not in ("reference_run",)
+                }
+        except Exception as e:
+            logger.debug("Failed to hydrate failed run checkpoint for %s: %s", resolved_id, e)
+
+        state_values.setdefault("user_directive", run_record["directive"])
+        state_values.setdefault("data_path", run_record["data_path"])
+
+        failure_reason = run_record.get("failure_reason")
+        plan_rejected = (
+            failure_reason == "plan_rejected"
+            or (
+                failure_reason is None
+                and run_record.get("is_approved") is False
+                and bool(state_values.get("analysis_plan"))
+                and not state_values.get("executed_code_blocks")
+            )
+        )
+        cancelled = failure_reason == "cancelled"
+        interrupted = (
+            failure_reason == "interrupted"
+            or (
+                failure_reason is None
+                and run_record.get("is_approved") is None
+                and not plan_rejected
+            )
+        )
+        error_msg = (
+            failure_reason[len("error: "):]
+            if isinstance(failure_reason, str) and failure_reason.startswith("error: ")
+            else None
+        )
+
+        run_summary = run_record.get("summary") or build_fallback_summary(
+            directive=run_record["directive"],
+            data_path=run_record["data_path"],
+            is_approved=run_record.get("is_approved"),
+            code_count=len(state_values.get("executed_code_blocks", [])),
+            plot_count=len(state_values.get("generated_plots", [])),
+            critic_feedback=state_values.get("critic_feedback", ""),
+        )
+        return {
+            "run_id": resolved_id,
+            "name": run_record.get("name"),
+            "summary": run_summary,
+            "phase": "failed",
+            "state": state_values,
+            "interrupted": interrupted,
+            "plan_rejected": plan_rejected,
+            "cancelled": cancelled,
+            "failure_reason": failure_reason,
+            "error": error_msg,
+        }
+
+    return None
+
+
+@app.get("/api/runs/{run_id}/state")
+async def get_run_state(run_id: str):
+    """Get the current state of a run (for reconnection after page refresh)."""
+    resolved_id = await asyncio.to_thread(resolve_run_id, DB_PATH, run_id) or run_id
+
+    # Check active run first
+    if active_run and active_run["run_id"] == resolved_id:
+        result = {
+            "run_id": resolved_id,
+            "name": active_run.get("name"),
+            "summary": None,
+            "phase": active_run["phase"],
+        }
+        if active_run["graph_app"] and active_run["graph_config"]:
+            try:
+                state = await asyncio.to_thread(
+                    active_run["graph_app"].get_state, active_run["graph_config"]
+                )
+                result["state"] = {
+                    k: v
+                    for k, v in state.values.items()
+                    if k not in ("reference_run",)  # Skip large fields
+                }
+            except Exception:
+                pass
+        return JSONResponse(content=result)
+
+    run_dir = _resolve_safe_run_dir(resolved_id)
+    payload = await asyncio.to_thread(_hydrate_non_active_run_state, resolved_id, run_dir)
+    if payload is not None:
+        return JSONResponse(content=payload)
+
+    raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+
+
+@app.post("/api/runs/{run_id}/summary")
+async def regenerate_run_summary(run_id: str):
+    """Generate or regenerate a short summary for a completed run."""
+    resolved_id = resolve_run_id(DB_PATH, run_id) or run_id
+    run_dir = _resolve_safe_run_dir(resolved_id)
+    memory_path = os.path.join(run_dir, "run_memory.json")
+    if not os.path.exists(memory_path):
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' memory not found.")
+
+    with open(memory_path, "r", encoding="utf-8") as f:
+        memory = json.load(f)
+
+    artifacts = memory.get("artifacts", {})
+    plot_count = len(artifacts.get("plots", []))
+    raw_code_count = memory.get("code_block_count")
+    if isinstance(raw_code_count, int):
+        code_count = raw_code_count
+    else:
+        pipeline_path = os.path.join(run_dir, "analysis_pipeline.py")
+        if os.path.exists(pipeline_path):
+            try:
+                with open(pipeline_path, "r", encoding="utf-8") as f_py:
+                    code_count = sum(
+                        1 for line in f_py if line.startswith("# --- ") and "Code Block" in line
+                    )
+            except Exception:
+                code_count = 1 if artifacts.get("pipeline_script") else 0
+        else:
+            code_count = 1 if artifacts.get("pipeline_script") else 0
+
+    summary = await asyncio.to_thread(
+        generate_run_summary,
+        memory.get("user_directive", ""),
+        memory.get("data_path", ""),
+        memory.get("analysis_plan", ""),
+        memory.get("critic_feedback", ""),
+        memory.get("is_approved"),
+        code_count,
+        plot_count,
+    )
+    update_run_summary(DB_PATH, resolved_id, summary)
+    _update_run_memory_fields(resolved_id, {"summary": summary})
+    return JSONResponse(content={"run_id": resolved_id, "summary": summary})
+
+
+def _read_report_sync(resolved_id: str, run_dir: str) -> Optional[dict]:
+    """Read and split final_report.md on a worker thread."""
+    report_path = os.path.join(run_dir, "final_report.md")
+    if not os.path.exists(report_path):
+        return None
+    with open(report_path, "r", encoding="utf-8") as f:
+        content = f.read()
+    run_record = get_run_by_id(DB_PATH, resolved_id)
+    summary = run_record.get("summary") if run_record else None
+    primary_report, audit_details = split_report_sections(content, summary=summary)
+    return {
+        "report": content,
+        "primary_report": primary_report,
+        "audit_details": audit_details,
+    }
+
+
+@app.get("/api/runs/{run_id}/report")
+async def get_run_report(run_id: str):
+    """Return the final_report.md content split into primary report and audit details."""
+    resolved_id = await asyncio.to_thread(resolve_run_id, DB_PATH, run_id) or run_id
+    run_dir = _resolve_safe_run_dir(resolved_id)
+    payload = await asyncio.to_thread(_read_report_sync, resolved_id, run_dir)
+    if payload is None:
+        raise HTTPException(status_code=404, detail="Report not found.")
+    return JSONResponse(content=payload)
+
+
+ALLOWED_PLOT_MEDIA_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+
+
+@app.get("/api/runs/{run_id}/plots/{filename}")
+async def get_run_plot(run_id: str, filename: str):
+    """Serve a saved plot image file for a run."""
+    # Security: prevent path traversal and restrict to image files
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+    _, ext = os.path.splitext(filename.lower())
+    media_type = ALLOWED_PLOT_MEDIA_TYPES.get(ext)
+    if not media_type:
+        raise HTTPException(
+            status_code=400,
+            detail="Only image plot files (.png, .jpg, .jpeg, .webp) can be served from this endpoint.",
+        )
+    resolved_id = resolve_run_id(DB_PATH, run_id) or run_id
+    run_dir = _resolve_safe_run_dir(resolved_id)
+    filepath = os.path.realpath(os.path.abspath(os.path.join(run_dir, filename)))
+    if os.path.commonpath([run_dir, filepath]) != run_dir or filepath == run_dir:
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+    if not os.path.exists(filepath):
+        raise HTTPException(status_code=404, detail="Plot not found.")
+    return FileResponse(filepath, media_type=media_type)
+
+
+def _accept_hitl_decision(run: dict, decision: Any, feedback: Any) -> tuple[bool, int, str]:
+    """
+    Validate and atomically accept an HITL decision so concurrent REST/WS
+    submissions cannot overwrite an already-submitted decision.
+    """
+    if decision not in ("approve", "reject"):
+        return False, 400, f"Invalid HITL decision: {decision!r}."
+    if feedback is not None and not isinstance(feedback, str):
+        return False, 400, "HITL feedback must be a string or null."
+    hitl_ev = run.get("hitl_event")
+    if run.get("phase") != RunPhase.AWAITING_HITL or (hitl_ev is not None and hitl_ev.is_set()):
+        return False, 409, "Run is not currently awaiting user decision."
+
+    clean_feedback = (feedback or "").strip()
+    if decision == "reject":
+        run["phase"] = RunPhase.FAILED
+    elif clean_feedback:
+        run["phase"] = RunPhase.PLANNING
+    else:
+        run["phase"] = RunPhase.EXECUTING
+
+    run["hitl_decision"] = {
+        "type": "hitl_response",
+        "decision": decision,
+        "feedback": clean_feedback,
+    }
+    if hitl_ev is not None:
+        hitl_ev.set()
+    return True, 200, "accepted"
+
+
+@app.post("/api/runs/{run_id}/hitl")
+async def submit_hitl_decision(run_id: str, req: HitlDecisionRequest):
+    """Submit an HITL plan approval, revision feedback, or rejection over REST."""
+    resolved_id = resolve_run_id(DB_PATH, run_id) or run_id
+    if not active_run or active_run["run_id"] != resolved_id:
+        raise HTTPException(status_code=404, detail="Run not found or not active.")
+    ok, status_code, detail = _accept_hitl_decision(active_run, req.decision, req.feedback)
+    if not ok:
+        raise HTTPException(status_code=status_code, detail=detail)
+    return JSONResponse(
+        content={"status": "accepted", "run_id": resolved_id, "decision": req.decision}
+    )
+
+
+@app.post("/api/runs/{run_id}/cancel")
+async def cancel_run(run_id: str):
+    """Cancel the active run (releases the single-session lock and notifies observers)."""
+    logger.info("Cancel requested for run: %s", run_id)
+    cancelled_id = await _cancel_active_run(run_id, reason="Run cancelled by user.")
+    if cancelled_id:
+        return JSONResponse(content={"status": "cancelled", "run_id": cancelled_id})
+    raise HTTPException(status_code=404, detail="Run not found or not active.")
+
+
+@app.delete("/api/runs/{run_id}")
+async def delete_run(
+    run_id: str,
+    x_admin_key: Optional[str] = Header(None, alias="X-Admin-Key"),
+):
+    """Permanently delete a past run (database entry, checkpoints, and output artifacts)."""
+    resolved_id = resolve_run_id(DB_PATH, run_id) or run_id
+    if active_run and active_run["run_id"] == resolved_id:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot delete an active run. Cancel it first.",
+        )
+
+    admin_key = os.environ.get("ADMIN_API_KEY", "").strip()
+    if admin_key:
+        if not x_admin_key or not hmac.compare_digest(x_admin_key, admin_key):
+            raise HTTPException(status_code=403, detail="Admin key required to delete runs.")
+
+    target_dir = _resolve_safe_run_dir(resolved_id)
+
+    run_record = get_run_by_id(DB_PATH, resolved_id)
+    dir_exists = os.path.isdir(target_dir)
+    if not run_record and not dir_exists:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+
+    await asyncio.to_thread(delete_run_db, DB_PATH, resolved_id)
+    if dir_exists:
+        await asyncio.to_thread(shutil.rmtree, target_dir)
+
+    return JSONResponse(content={"status": "deleted", "run_id": resolved_id})
+
+
+# ---------------------------------------------------------------------------
+# WebSocket: Real-time graph execution stream
+# ---------------------------------------------------------------------------
+
+
+@app.websocket("/api/runs/{run_id}/stream")
+async def stream_run(websocket: WebSocket, run_id: str, last_seq: int = Query(0, ge=0)):
+    """
+    WebSocket endpoint that attaches to the active background run and streams events.
+
+    Protocol:
+    - Server → Client: JSON events (status, plan_ready, hitl_required, code_block, plot, critic_verdict, completed, rejected, cancelled, error)
+    - Client → Server: JSON commands (hitl_response, cancel)
+    """
+    await websocket.accept()
+
+    resolved_id = resolve_run_id(DB_PATH, run_id) or run_id
+
+    # Validate that this run exists and is the active run
+    if not active_run or active_run["run_id"] != resolved_id:
+        await websocket.send_json(
+            {
+                "type": "error",
+                "code": "run_not_active",
+                "message": f"Run '{run_id}' is not active.",
+            }
+        )
+        await websocket.close(code=1008)
+        return
+
+    run = active_run
+    lock = run.setdefault("event_lock", asyncio.Lock())
+    websockets_set = run.setdefault("websockets", set())
+
+    # Replay unseen events without holding event_lock across network I/O
+    sent_seq = last_seq
+    while True:
+        async with lock:
+            pending = [
+                event
+                for event in run.get("event_log", [])
+                if (event.get("seq") or 0) > sent_seq
+            ]
+            if not pending:
+                websockets_set.add(websocket)
+                break
+        for event in pending:
+            await websocket.send_json(event)
+            ev_seq = event.get("seq")
+            if isinstance(ev_seq, int) and ev_seq > sent_seq:
+                sent_seq = ev_seq
+
+    try:
+        while True:
+            # If the run has finished and active_run cleared, exit the listener loop
+            if not active_run or active_run["run_id"] != resolved_id:
+                break
+
+            data = await websocket.receive_text()
+            try:
+                command = json.loads(data)
+            except json.JSONDecodeError:
+                await websocket.send_json(
+                    {"type": "error", "message": "Invalid JSON in command."}
+                )
+                continue
+
+            cmd_type = command.get("type")
+            if cmd_type == "hitl_response":
+                ok, _, detail = _accept_hitl_decision(
+                    run, command.get("decision"), command.get("feedback")
+                )
+                if not ok:
+                    await websocket.send_json({"type": "error", "message": detail})
+            elif cmd_type == "cancel":
+                logger.info("Client requested run cancellation via WebSocket command.")
+                await _cancel_active_run(resolved_id, reason="Run cancelled by client.")
+                break
+            else:
+                await websocket.send_json(
+                    {"type": "error", "message": f"Unknown command type: {cmd_type}"}
+                )
+    except (WebSocketDisconnect, RuntimeError):
+        logger.info("WebSocket observer disconnected from run %s.", resolved_id)
+    finally:
+        # Deregister the connection
+        websockets_set.discard(websocket)
+
+
+# ---------------------------------------------------------------------------
+# Graph execution helpers (run in thread via asyncio.to_thread)
+# ---------------------------------------------------------------------------
+
+
+def _run_graph_phase_1(graph_app, initial_state: dict | None, config: dict) -> None:
+    """
+    Run the graph from initial state until it hits the interrupt_before=["approval_gate"].
+    This executes the planner node.
+    """
+    for event in graph_app.stream(initial_state, config=config):
+        # The stream yields events for each node. We just consume them;
+        # the state is persisted in the checkpointer.
+        pass
+
+
+def _run_graph_phase_2(
+    graph_app,
+    config: dict,
+    on_event=None,
+    cancel_event: threading.Event | None = None,
+) -> list[tuple[str, dict]]:
+    """
+    Resume graph execution after HITL approval (stream(None, config)).
+    Collects all node events (executor, critic) and optionally forwards each
+    node output live to `on_event(node_name, node_data)`.
+    """
+    events = []
+    for event in graph_app.stream(None, config=config):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        for node_name, node_data in event.items():
+            events.append((node_name, node_data))
+            if on_event is not None:
+                on_event(node_name, node_data)
+    return events

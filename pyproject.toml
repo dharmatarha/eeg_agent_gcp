@@ -1,0 +1,76 @@
+[build-system]
+requires = ["setuptools>=61.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eeg-agent-gcp"
+version = "0.1.0"
+description = "EEG-ADK Multi-Agent System (GCP Cloud Edition)"
+readme = "README.md"
+authors = [
+    { name = "EEG Agent Developers" }
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+]
+requires-python = ">=3.10"
+dependencies = [
+    "langgraph",
+    "langchain",
+    "langchain-classic",
+    "langchain-openai",
+    "langchain-google-genai",
+    "langchain-chroma",
+    "chromadb",
+    "jupyter_client",
+    "websockets",
+    "websocket-client",
+    "pydantic",
+    "mne",
+    "python-dotenv",
+    "pypdf",
+    "lark",
+    "langgraph-checkpoint-sqlite",
+    "ddgs",
+    "Pillow",
+]
+
+[project.optional-dependencies]
+web = [
+    "fastapi",
+    "uvicorn[standard]",
+    "python-multipart",
+]
+gcp = [
+    "psycopg[binary]",
+    "psycopg-pool",
+    "langgraph-checkpoint-postgres",
+    "google-cloud-storage",
+    "google-cloud-compute",
+    "google-auth",
+]
+ingest = [
+    "docling",
+    "unstructured[pdf]",
+    "langchain-huggingface",
+    "sentence-transformers",
+    "beautifulsoup4",
+    "requests",
+]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+    "pytest-mock",
+    "httpx",
+]
+
+[project.scripts]
+eeg-agent = "main:main"
+
+[tool.setuptools]
+py-modules = ["main"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
