@@ -48,7 +48,8 @@ function ToolUIs() {
     toolName: "plot_display",
     render: ({ args }) => (
       <PlotGallery
-        base64={args.base64 as string}
+        base64={args.base64 as string | undefined}
+        url={args.url as string | undefined}
         index={args.index as number}
       />
     ),

@@ -72,6 +72,9 @@ def client(data_dir, output_dir, tmp_path, monkeypatch):
     init_db(test_db_path)
     sync_past_runs(test_db_path, str(output_dir))
     monkeypatch.setenv("EEG_DATA_DIR", str(data_dir))
+    monkeypatch.delenv("GCS_OUTPUT_BUCKET", raising=False)
+    monkeypatch.delenv("GCS_DATA_BUCKET", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
 
     with patch("src.web.server.DATA_DIR", str(data_dir)), \
          patch("src.web.server.OUTPUT_DIR", str(output_dir)), \
@@ -1509,4 +1512,237 @@ class TestAgentProgressCallbackHandler:
 class AsyncMock(MagicMock):
     async def __call__(self, *args, **kwargs):
         return super(AsyncMock, self).__call__(*args, **kwargs)
+
+
+class TestMilestone2GcsIntegration:
+    """Offline tests for GCS dataset browse/upload URLs and GCS artifact/plot endpoints."""
+
+    def test_browse_and_upload_urls_endpoints(self, client, monkeypatch):
+        # 503 when GCS_DATA_BUCKET is unset
+        no_bucket = client.post(
+            "/api/data/upload-urls",
+            json={"files": [{"relative_path": "sample.fif", "size_bytes": 128}]},
+        )
+        assert no_bucket.status_code == 503
+
+        # Local browse flags gcs_upload_enabled=False
+        local_browse = client.get("/api/data/browse").json()
+        assert local_browse["source"] == "local"
+        assert local_browse["gcs_upload_enabled"] is False
+
+        monkeypatch.setenv("GCS_DATA_BUCKET", "eeg-dev-bucket")
+        sample_tree = [
+            {
+                "name": "ds004408",
+                "path": "ds004408",
+                "type": "directory",
+                "is_bids": True,
+                "children": [],
+            }
+        ]
+        with patch("src.web.server.list_gcs_data_tree", return_value=sample_tree) as mock_list:
+            gcs_browse = client.get("/api/data/browse")
+            assert gcs_browse.status_code == 200
+            body = gcs_browse.json()
+            assert body["source"] == "gcs"
+            assert body["gcs_upload_enabled"] is True
+            assert body["bucket"] == "eeg-dev-bucket"
+            assert body["tree"] == sample_tree
+            mock_list.assert_called_once_with("eeg-dev-bucket", "datasets")
+
+        # 400 on path traversal via generate_upload_urls ValueError
+        with patch("google.cloud.storage.Client"), patch("google.auth.default", return_value=(MagicMock(valid=True, token="tok", service_account_email="sa@proj.iam.gserviceaccount.com"), "proj")):
+            bad_resp = client.post(
+                "/api/data/upload-urls",
+                json={"files": [{"relative_path": "../escape.fif", "size_bytes": 10}]},
+            )
+            assert bad_resp.status_code == 400
+
+        fake_payload = {
+            "bucket": "eeg-dev-bucket",
+            "prefix": "datasets",
+            "expires_in_seconds": 900,
+            "uploads": [
+                {
+                    "relative_path": "ds001/sub-01.fif",
+                    "object_name": "datasets/ds001/sub-01.fif",
+                    "gcs_uri": "gs://eeg-dev-bucket/datasets/ds001/sub-01.fif",
+                    "upload_url": "https://storage.googleapis.com/signed-put",
+                    "method": "PUT",
+                    "resumable": False,
+                    "required_headers": {"Content-Type": "application/octet-stream"},
+                }
+            ],
+        }
+        with patch("src.web.server.generate_upload_urls", return_value=fake_payload) as mock_gen:
+            ok_resp = client.post(
+                "/api/data/upload-urls",
+                json={
+                    "dataset_prefix": "ds001",
+                    "files": [{"relative_path": "sub-01.fif", "size_bytes": 2048}],
+                },
+            )
+            assert ok_resp.status_code == 200
+            assert ok_resp.json()["uploads"][0]["upload_url"] == "https://storage.googleapis.com/signed-put"
+            mock_gen.assert_called_once()
+
+    def test_gcs_artifact_store_endpoints(self, client, monkeypatch):
+        from types import SimpleNamespace
+        from src.web.storage import GcsArtifactStore
+        from src.web.db import insert_run
+        import src.web.server as server
+
+        objects: dict[str, bytes] = {}
+
+        class NotFound(Exception):
+            pass
+
+        class _MemBlob:
+            def __init__(self, name):
+                self.name = name
+
+            def upload_from_string(self, data: bytes, content_type: str = ""):
+                objects[self.name] = bytes(data)
+
+            def download_as_bytes(self):
+                if self.name not in objects:
+                    raise NotFound(self.name)
+                return objects[self.name]
+
+            def exists(self):
+                return self.name in objects
+
+            def delete(self):
+                objects.pop(self.name, None)
+
+        class _MemBucket:
+            def blob(self, name):
+                return _MemBlob(name)
+
+            def list_blobs(self, prefix: str = ""):
+                return [
+                    SimpleNamespace(name=k, delete=lambda k=k: objects.pop(k, None))
+                    for k in sorted(list(objects.keys()))
+                    if k.startswith(prefix)
+                ]
+
+        fake_client = SimpleNamespace(bucket=lambda _name: _MemBucket())
+        gcs_store = GcsArtifactStore("eeg-out-bucket", client=fake_client)
+        gcs_run_id = "run_20261214_155000_gcstest"
+
+        gcs_store.write_text(
+            gcs_run_id,
+            "final_report.md",
+            "# Cloud Report\n\n## Executive Summary\nGreat.",
+        )
+        gcs_store.write_text(
+            gcs_run_id,
+            "analysis_pipeline.py",
+            "# --- Iteration 1, Code Block 1 ---\nprint('ok')\n",
+        )
+        gcs_store.write_bytes(gcs_run_id, "plot_1.png", b"\x89PNGcloud", content_type="image/png")
+        gcs_store.write_text(
+            gcs_run_id,
+            "run_memory.json",
+            json.dumps({
+                "thread_id": gcs_run_id,
+                "name": "gcs-run",
+                "created_by": "alice@lab.org",
+                "summary": "Cloud summary.",
+                "timestamp": "2026-12-14T15:50:00",
+                "user_directive": "Run cloud ERP",
+                "data_path": "/mnt/data/sample.fif",
+                "analysis_plan": "Plan",
+                "is_approved": True,
+                "code_block_count": 1,
+                "artifacts": {
+                    "pipeline_script": f"output/{gcs_run_id}/analysis_pipeline.py",
+                    "report": f"output/{gcs_run_id}/final_report.md",
+                    "plots": [f"output/{gcs_run_id}/plot_1.png"],
+                },
+            }),
+        )
+        insert_run(
+            server._get_db_target(),
+            gcs_run_id,
+            "2026-12-14T15:50:00",
+            "Run cloud ERP",
+            "completed",
+            True,
+            "/mnt/data/sample.fif",
+            name="gcs-run",
+            summary="Cloud summary.",
+            created_by="alice@lab.org",
+        )
+
+        with patch("src.web.server._get_artifact_store", return_value=gcs_store), \
+             patch("src.web.server.build_workflow", side_effect=RuntimeError("no checkpoint")):
+            rep = client.get(f"/api/runs/{gcs_run_id}/report")
+            assert rep.status_code == 200
+            assert "Cloud Report" in rep.json()["report"]
+
+            plt_ok = client.get(f"/api/runs/{gcs_run_id}/plots/plot_1.png")
+            assert plt_ok.status_code == 200
+            assert plt_ok.content == b"\x89PNGcloud"
+
+            plt_404 = client.get(f"/api/runs/{gcs_run_id}/plots/missing.png")
+            assert plt_404.status_code == 404
+
+            state_resp = client.get(f"/api/runs/{gcs_run_id}/state")
+            assert state_resp.status_code == 200
+            state_json = state_resp.json()
+            assert state_json["created_by"] == "alice@lab.org"
+            assert state_json["state"]["generated_plots"] == [
+                f"/api/runs/{gcs_run_id}/plots/plot_1.png"
+            ]
+
+            with patch("src.web.server.generate_run_summary", return_value="Updated cloud summary."):
+                sum_resp = client.post(f"/api/runs/{gcs_run_id}/summary")
+                assert sum_resp.status_code == 200
+                assert sum_resp.json()["summary"] == "Updated cloud summary."
+                assert json.loads(gcs_store.read_text(gcs_run_id, "run_memory.json"))["summary"] == "Updated cloud summary."
+
+            del_resp = client.delete(f"/api/runs/{gcs_run_id}")
+            assert del_resp.status_code == 200
+            assert gcs_store.list_files(gcs_run_id) == []
+
+    @pytest.mark.asyncio
+    async def test_callback_offloads_streamed_plot_to_gcs_without_base64(self):
+        import base64
+        import uuid
+        from types import SimpleNamespace
+        from src.web.server import AgentProgressCallbackHandler
+        from src.web.storage import GcsArtifactStore
+
+        objects: dict[str, bytes] = {}
+        fake_bucket = SimpleNamespace(
+            blob=lambda name: SimpleNamespace(
+                upload_from_string=lambda data, content_type="": objects.__setitem__(name, bytes(data))
+            )
+        )
+        fake_client = SimpleNamespace(bucket=lambda _name: fake_bucket)
+        store = GcsArtifactStore("stream-bucket", client=fake_client)
+
+        events = []
+
+        async def broadcast(ev):
+            events.append(ev)
+
+        loop = asyncio.get_running_loop()
+        cb = AgentProgressCallbackHandler("run_stream_gcs", loop, broadcast, artifact_store=store)
+        tool_run_id = uuid.uuid4()
+        cb.on_tool_start({"name": "stateful_jupyter_exec"}, json.dumps({"code_string": "plot()"}), run_id=tool_run_id)
+        raw_png = b"\x89PNGstream"
+        cb.on_tool_end(
+            json.dumps({"logs": "done", "error": False, "images": [base64.b64encode(raw_png).decode("ascii")]}),
+            run_id=tool_run_id,
+        )
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        plot_ev = next(e for e in events if e["type"] == "plot")
+        assert plot_ev["url"] == "/api/runs/run_stream_gcs/plots/plot_stream_1.png"
+        assert plot_ev["filename"] == "plot_stream_1.png"
+        assert "base64" not in plot_ev
+        assert objects["output/run_stream_gcs/plot_stream_1.png"] == raw_png
 

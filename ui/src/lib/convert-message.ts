@@ -73,7 +73,8 @@ export function convertMessage(message: EegMessage): ThreadMessageLike {
             toolCallId: `plot-${message.id}`,
             toolName: "plot_display",
             args: {
-              base64: meta.base64 as string,
+              ...(typeof meta.base64 === "string" ? { base64: meta.base64 } : {}),
+              ...(typeof meta.url === "string" ? { url: meta.url } : {}),
               index: meta.index as number,
             },
           },

@@ -392,3 +392,54 @@ class TestFinalizeRun:
         assert memory["code_block_count"] == 1
         assert result["plot_files"] == ["plot_1.png"]
         assert os.path.getsize(os.path.join(result["output_dir"], "plot_1.png")) == len(tiny_png)
+
+    def test_finalize_with_gcs_store_and_existing_artifact_refs(self, mock_app_and_state):
+        """finalize_run writes outputs to GcsArtifactStore and keeps existing artifact plot refs."""
+        from types import SimpleNamespace
+        from src.web.storage import GcsArtifactStore, make_plot_artifact_ref
+
+        objects: dict[str, bytes] = {}
+
+        class _MemBlob:
+            def __init__(self, name):
+                self.name = name
+
+            def upload_from_string(self, data: bytes, content_type: str = ""):
+                objects[self.name] = bytes(data)
+
+            def download_as_bytes(self):
+                return objects[self.name]
+
+            def exists(self):
+                return self.name in objects
+
+            def delete(self):
+                objects.pop(self.name, None)
+
+        fake_bucket = SimpleNamespace(blob=lambda name: _MemBlob(name), list_blobs=lambda prefix="": [])
+        fake_client = SimpleNamespace(bucket=lambda _name: fake_bucket)
+        store = GcsArtifactStore("unit-test-bucket", client=fake_client)
+
+        app, state = mock_app_and_state
+        run_id = "test_run_gcs_014"
+        pre_png = b"\x89PNG\r\n\x1a\nprestored"
+        store.write_bytes(run_id, "plot_1.png", pre_png, content_type="image/png")
+        state["generated_plots"] = [make_plot_artifact_ref("plot_1.png")]
+
+        result = finalize_run(
+            app,
+            {"configurable": {"thread_id": run_id}},
+            run_id,
+            "Cloud finalization test",
+            created_by="alice@lab.org",
+            artifact_store=store,
+        )
+
+        assert result["output_dir"] == f"gs://unit-test-bucket/output/{run_id}"
+        assert result["report_path"] == f"gs://unit-test-bucket/output/{run_id}/final_report.md"
+        assert result["plot_files"] == ["plot_1.png"]
+        assert objects[f"output/{run_id}/plot_1.png"] == pre_png
+        assert f"output/{run_id}/analysis_pipeline.py" in objects
+        mem = json.loads(objects[f"output/{run_id}/run_memory.json"].decode("utf-8"))
+        assert mem["created_by"] == "alice@lab.org"
+        assert mem["artifacts"]["plots"] == [f"output/{run_id}/plot_1.png"]

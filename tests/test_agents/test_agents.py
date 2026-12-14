@@ -169,3 +169,25 @@ def test_critic_includes_reference_run_memory(mock_get_llm):
     assert "Reference Run Memory:" in human_text
     assert "ref_run_001" in human_text
     assert "Baseline ERP" in human_text
+
+
+@patch("src.agents.critic.get_artifact_store")
+@patch("src.agents.critic.get_llm")
+def test_critic_resolves_plot_artifact_refs(mock_get_llm, mock_get_store):
+    mock_llm = MagicMock()
+    mock_llm.invoke.return_value = MagicMock(content="APPROVE")
+    mock_get_llm.return_value = mock_llm
+
+    fake_bytes = b"\x89PNG\r\n\x1a\nfrom-gcs"
+    fake_store = MagicMock()
+    fake_store.read_bytes.return_value = fake_bytes
+    mock_get_store.return_value = fake_store
+
+    critic = get_critic_agent(thread_id="run_gcs_critic")
+    res = critic({"execution_logs": "ok", "generated_plots": ["artifact:plot_1.png"]})
+
+    assert res == "APPROVE"
+    fake_store.read_bytes.assert_called_once_with("run_gcs_critic", "plot_1.png")
+    human_content = mock_llm.invoke.call_args[0][0][1].content
+    expected_url = "data:image/png;base64," + base64.b64encode(fake_bytes).decode("ascii")
+    assert {"type": "image_url", "image_url": {"url": expected_url}} in human_content

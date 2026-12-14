@@ -269,6 +269,11 @@ export function RunHistory({ refreshKey = 0 }: RunHistoryProps) {
                     <p className="text-xs text-slate-500 truncate mt-0.5 pl-5">
                       {run.summary || run.directive?.slice(0, 50)}
                     </p>
+                    {run.created_by && (
+                      <p className="text-[10px] text-slate-500/80 truncate pl-5 mt-0.5">
+                        {run.created_by}
+                      </p>
+                    )}
                   </Link>
                   <button
                     type="button"

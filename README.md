@@ -80,8 +80,8 @@ Upstream [`dharmatarha/eeg_agent`](https://github.com/dharmatarha/eeg_agent) alr
 
 Key GCP-native modules planned for implementation in this repository:
 - [x] Cloud SQL PostgreSQL persistence adapter (`DATABASE_URL` + `created_by` IAP attribution + `langgraph-checkpoint-postgres`, plus `RunArtifactStore` interface in `src/web/storage.py`)
-- [ ] `GCS_OUTPUT_BUCKET` full finalization & streaming `plot_*.png` adapter (`src/web/finalize.py`, `src/web/server.py`)
-- [ ] Direct GCS List Objects `/api/data/browse` + `POST /api/data/upload-urls` (V4 Signed URL / Resumable / BIDS batch uploads + UI)
+- [x] `GCS_OUTPUT_BUCKET` full finalization & streaming `plot_*.png` adapter (`src/web/finalize.py`, `src/web/server.py`, `src/graph/workflow.py`, `src/agents/critic.py`, `src/tools/reference_run_reader.py`)
+- [x] Direct GCS List Objects `/api/data/browse` + `POST /api/data/upload-urls` (V4 Signed URL / Resumable / BIDS batch uploads + UI in `src/web/gcs_data.py` & `ui/`)
 - [ ] Compute Engine VM lifecycle orchestrator (`STOPPING` wait, `instances.start`, `:8890` health/stage-in/lease/stage-out)
 - [ ] VM Host Control Daemon (`:8890` systemd service + Zip-Slip archive guard + lease-aware `poweroff` watchdog)
 - [ ] Multi-container Cloud Run packaging (`docker/ingress` Nginx/Caddy `:8080`, `deploy/service.yaml`, optional Terraform)

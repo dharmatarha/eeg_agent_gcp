@@ -6,6 +6,13 @@ from src.agents.executor import get_executor_agent
 from src.agents.critic import get_critic_agent
 from src.utils.llm_output import normalize_llm_text, parse_critic_verdict
 from src.web.db import is_postgres_target
+from src.web.storage import (
+    decode_base64_image,
+    get_artifact_store,
+    is_gcs_output_enabled,
+    make_plot_artifact_ref,
+    parse_plot_artifact_ref,
+)
 import json
 import logging
 import os
@@ -361,6 +368,35 @@ def executor_node(state: AgentState, config=None):
                 pass
 
     error_occurred = bool(last_exec_error) if last_exec_error is not None else False
+
+    if images and thread_id and is_gcs_output_enabled():
+        try:
+            store = get_artifact_store()
+            offloaded_images: list[str] = []
+            for idx, img_item in enumerate(images):
+                if parse_plot_artifact_ref(img_item) is not None:
+                    offloaded_images.append(img_item)
+                    continue
+                try:
+                    filename = (
+                        f"plot_{idx + 1}.png"
+                        if iteration == 1
+                        else f"plot_iter{iteration}_{idx + 1}.png"
+                    )
+                    img_bytes = decode_base64_image(str(img_item))
+                    store.write_bytes(thread_id, filename, img_bytes, content_type="image/png")
+                    offloaded_images.append(make_plot_artifact_ref(filename))
+                except Exception as e:
+                    logger.warning(
+                        "Failed to offload plot %d for run %s to GCS; keeping inline payload: %s",
+                        idx,
+                        thread_id,
+                        e,
+                    )
+                    offloaded_images.append(img_item)
+            images = offloaded_images
+        except Exception as e:
+            logger.warning("Skipping GCS plot offload for run %s: %s", thread_id, e)
 
     logger.info(
         "Executor Node: Finished execution. Success=%s. Generated %d plots.",

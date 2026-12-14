@@ -3,13 +3,14 @@ import io
 import json
 import logging
 import re
-from typing import Optional
+from typing import Any, Optional
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from src import config
 from src.agents.llm_factory import get_llm
 from src.utils.llm_output import normalize_llm_text
 from src.utils.sandbox_env import get_allowed_library_summary, get_sandbox_limits
+from src.web.storage import get_artifact_store, parse_plot_artifact_ref
 
 logger = logging.getLogger("eeg_agent.critic")
 
@@ -18,23 +19,40 @@ def _prepare_critic_image(
     img_b64: str,
     max_bytes: int = 1_500_000,
     max_dim: int = 1600,
+    thread_id: Optional[str] = None,
+    artifact_store: Any = None,
 ) -> Optional[str]:
     """
-    Validate and optionally downscale a base64 PNG plot for multimodal VLM review.
+    Validate and optionally downscale a base64 PNG plot (or `artifact:<filename>`
+    reference stored in `RunArtifactStore`) for multimodal VLM review.
     Returns cleaned base64 string, or None if invalid.
     """
     if not isinstance(img_b64, str):
         return None
-    cleaned = re.sub(r"^data:image/[^;]+;base64,", "", img_b64.strip(), flags=re.IGNORECASE)
-    cleaned = re.sub(r"\s+", "", cleaned)
-    if not cleaned:
-        return None
 
-    try:
-        raw_bytes = base64.b64decode(cleaned, validate=True)
-    except Exception as e:
-        logger.warning("Skipping invalid base64 plot payload in Critic: %s", e)
-        return None
+    ref_filename = parse_plot_artifact_ref(img_b64)
+    if ref_filename is not None:
+        if not thread_id:
+            logger.warning("Cannot resolve plot artifact %r without thread_id.", ref_filename)
+            return None
+        try:
+            store = artifact_store or get_artifact_store()
+            raw_bytes = store.read_bytes(thread_id, ref_filename)
+            cleaned = base64.b64encode(raw_bytes).decode("ascii")
+        except Exception as e:
+            logger.warning("Failed loading plot artifact %r for run %s: %s", ref_filename, thread_id, e)
+            return None
+    else:
+        cleaned = re.sub(r"^data:image/[^;]+;base64,", "", img_b64.strip(), flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s+", "", cleaned)
+        if not cleaned:
+            return None
+
+        try:
+            raw_bytes = base64.b64decode(cleaned, validate=True)
+        except Exception as e:
+            logger.warning("Skipping invalid base64 plot payload in Critic: %s", e)
+            return None
 
     if len(raw_bytes) > max_bytes:
         try:
@@ -167,7 +185,12 @@ VERDICT RULES:
         
         # Validate and attach base64 images
         for img_b64 in selected_plots:
-            prepared = _prepare_critic_image(img_b64, max_bytes=max_bytes, max_dim=max_dim)
+            prepared = _prepare_critic_image(
+                img_b64,
+                max_bytes=max_bytes,
+                max_dim=max_dim,
+                thread_id=thread_id,
+            )
             if prepared:
                 content.append({
                     "type": "image_url",

@@ -108,3 +108,25 @@ def test_read_reference_run_file_blocks_symlink_escape(tmp_path):
             os.unlink(symlink_run_dir)
         if created_output_dir and os.path.isdir(output_dir) and not os.listdir(output_dir):
             os.rmdir(output_dir)
+
+
+def test_read_reference_run_file_from_gcs_store(monkeypatch):
+    from unittest.mock import MagicMock
+
+    monkeypatch.setenv("GCS_OUTPUT_BUCKET", "my-gcs-bucket")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pw@127.0.0.1:5432/eeg")
+    fake_store = MagicMock()
+    fake_store.exists.return_value = True
+    fake_store.read_text.return_value = "import mne\n# from gcs"
+
+    with patch("src.tools.reference_run_reader.resolve_run_id", return_value="run_20261214_gcs"), \
+         patch("src.tools.reference_run_reader.get_artifact_store", return_value=fake_store):
+        result_str = read_reference_run_file.invoke({
+            "filename": "analysis_pipeline.py",
+            "reference_thread_id": "named-gcs-run",
+        })
+
+    result = json.loads(result_str)
+    assert result["reference_thread_id"] == "run_20261214_gcs"
+    assert result["content"] == "import mne\n# from gcs"
+    fake_store.read_text.assert_called_once_with("run_20261214_gcs", "analysis_pipeline.py")

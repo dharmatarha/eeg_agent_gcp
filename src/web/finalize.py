@@ -8,7 +8,6 @@ output artifacts (final report, pipeline script, plots, run memory).
 
 import os
 import re
-import base64
 import json
 import logging
 from datetime import datetime
@@ -16,6 +15,14 @@ from typing import Optional
 
 from src import config as src_config
 from src.utils.llm_output import normalize_llm_text
+from src.web.storage import (
+    GcsArtifactStore,
+    LocalArtifactStore,
+    RunArtifactStore,
+    decode_base64_image,
+    get_artifact_store,
+    parse_plot_artifact_ref,
+)
 
 logger = logging.getLogger("eeg_agent.finalize")
 
@@ -186,6 +193,7 @@ def finalize_run(
     run_name: Optional[str] = None,
     use_llm_summary: Optional[bool] = None,
     created_by: Optional[str] = None,
+    artifact_store: Optional[RunArtifactStore] = None,
 ) -> dict:
     """
     Generate all output artifacts for a completed graph run.
@@ -195,15 +203,19 @@ def finalize_run(
         config: The LangGraph config dict (with thread_id in configurable).
         thread_id: The unique run identifier (e.g., "run_20260704_123456_abc12345").
         directive: The original user directive string.
-        output_base_dir: Base directory for outputs. Defaults to <project_root>/output.
+        output_base_dir: Base directory for local outputs. Defaults to <project_root>/output.
+        run_name: Optional human-readable name for the run.
+        use_llm_summary: Override whether an LLM summarizes the run.
+        created_by: Optional normalized creator identity (e.g. from Cloud IAP).
+        artifact_store: Optional `RunArtifactStore` override (defaults to `get_artifact_store`).
 
     Returns:
         A dict with:
-        - output_dir: Absolute path to the run output directory.
-        - report_path: Path to final_report.md.
-        - pipeline_path: Path to analysis_pipeline.py (or None).
+        - output_dir: Path or `gs://` prefix to the run output location.
+        - report_path: Path or `gs://` URI to final_report.md.
+        - pipeline_path: Path or `gs://` URI to analysis_pipeline.py (or None).
         - plot_files: List of saved plot filenames.
-        - memory_path: Path to run_memory.json.
+        - memory_path: Path or `gs://` URI to run_memory.json.
     """
     if output_base_dir is None:
         project_root = os.path.abspath(
@@ -211,24 +223,47 @@ def finalize_run(
         )
         output_base_dir = os.path.join(project_root, "output")
 
-    output_dir = os.path.join(output_base_dir, thread_id)
-    os.makedirs(output_dir, exist_ok=True)
+    store = artifact_store or get_artifact_store(output_base_dir)
+    is_local = isinstance(store, LocalArtifactStore)
+    if is_local:
+        output_dir = os.path.join(output_base_dir, thread_id)
+        os.makedirs(output_dir, exist_ok=True)
+    elif isinstance(store, GcsArtifactStore):
+        output_dir = (
+            f"gs://{store.bucket_name}/{store.prefix}/{thread_id}"
+            if store.prefix
+            else f"gs://{store.bucket_name}/{thread_id}"
+        )
+    else:
+        output_dir = f"{thread_id}"
 
     state_data = app.get_state(config).values
 
-    # --- Save Base64 plots to disk ---
+    # --- Persist Base64 plots or keep already-stored artifact references ---
     generated_plots = state_data.get("generated_plots", [])
-    plot_files = []
-    for idx, img_b64 in enumerate(generated_plots):
+    plot_files: list[str] = []
+    seen_plot_files: set[str] = set()
+    for idx, img_item in enumerate(generated_plots):
         try:
-            cleaned_b64 = re.sub(r"^data:image/[^;]+;base64,", "", str(img_b64).strip(), flags=re.IGNORECASE)
-            img_data = base64.b64decode(cleaned_b64)
-            filename = f"plot_{idx + 1}.png"
-            filepath = os.path.join(output_dir, filename)
-            with open(filepath, "wb") as f_img:
-                f_img.write(img_data)
-            plot_files.append(filename)
-            logger.info("Saved generated plot: %s", filepath)
+            ref_filename = parse_plot_artifact_ref(img_item)
+            if ref_filename is not None:
+                if store.exists(thread_id, ref_filename) and ref_filename not in seen_plot_files:
+                    plot_files.append(ref_filename)
+                    seen_plot_files.add(ref_filename)
+                continue
+
+            img_data = decode_base64_image(str(img_item))
+            candidate = f"plot_{idx + 1}.png"
+            suffix = 1
+            while candidate in seen_plot_files:
+                candidate = f"plot_{idx + 1}_{suffix}.png"
+                suffix += 1
+            saved_ref = store.write_bytes(
+                thread_id, candidate, img_data, content_type="image/png"
+            )
+            plot_files.append(candidate)
+            seen_plot_files.add(candidate)
+            logger.info("Saved generated plot: %s", saved_ref)
         except Exception as e:
             logger.error("Failed to save plot %d: %s", idx, e)
 
@@ -252,18 +287,27 @@ def finalize_run(
 
     pipeline_path = None
     if successful_code:
-        pipeline_path = os.path.join(output_dir, "analysis_pipeline.py")
-        with open(pipeline_path, "w", encoding="utf-8") as f_py:
-            f_py.write("#!/usr/bin/env python\n")
-            f_py.write('"""\nGenerated EEG Analysis Pipeline\n')
-            f_py.write(f"Session Thread ID: {thread_id}\n")
-            f_py.write(f"User Directive: {directive}\n")
-            if state_data.get("retry_count", 0) > 0:
-                f_py.write("Note: Earlier iterations' non-duplicate successful blocks are retained for stateful variable continuity.\n")
-            f_py.write('"""\n\n')
-            f_py.write("import mne\n")
-            f_py.write("mne.set_config('MNE_MEMMAP_MIN_SIZE', '10M')\n\n")
-            f_py.write("\n".join(successful_code))
+        pipeline_parts = [
+            "#!/usr/bin/env python\n",
+            '"""\nGenerated EEG Analysis Pipeline\n',
+            f"Session Thread ID: {thread_id}\n",
+            f"User Directive: {directive}\n",
+        ]
+        if state_data.get("retry_count", 0) > 0:
+            pipeline_parts.append(
+                "Note: Earlier iterations' non-duplicate successful blocks are retained for stateful variable continuity.\n"
+            )
+        pipeline_parts.extend([
+            '"""\n\n',
+            "import mne\n",
+            "mne.set_config('MNE_MEMMAP_MIN_SIZE', '10M')\n\n",
+            "\n".join(successful_code),
+        ])
+        pipeline_path = store.write_text(
+            thread_id,
+            "analysis_pipeline.py",
+            "".join(pipeline_parts),
+        )
         logger.info("Saved successful analysis pipeline script to %s", pipeline_path)
 
     clean_name = run_name.strip() if isinstance(run_name, str) and run_name.strip() else None
@@ -281,82 +325,83 @@ def finalize_run(
     )
 
     # --- Generate final_report.md (primary results first, audit appendix second) ---
-    report_path = os.path.join(output_dir, "final_report.md")
     report_title = clean_name if clean_name else f"Session `{thread_id}`"
     rag_history = state_data.get("rag_history", [])
-    with open(report_path, "w", encoding="utf-8") as f:
-        f.write(f"# Final Analysis Report - {report_title}\n\n")
-        if clean_name:
-            f.write(f"**Session:** `{thread_id}`\n\n")
+    report_parts: list[str] = [f"# Final Analysis Report - {report_title}\n\n"]
+    if clean_name:
+        report_parts.append(f"**Session:** `{thread_id}`\n\n")
 
-        f.write("## Executive Summary\n")
-        f.write(summary)
-        f.write("\n\n")
+    report_parts.append("## Executive Summary\n")
+    report_parts.append(summary)
+    report_parts.append("\n\n")
 
-        f.write("## Methods, Results & Quality Assurance\n")
-        f.write(state_data.get("critic_feedback", "No critic feedback registered."))
+    report_parts.append("## Methods, Results & Quality Assurance\n")
+    report_parts.append(state_data.get("critic_feedback", "No critic feedback registered."))
 
-        if plot_files:
-            f.write("\n\n## Visual Artifacts\n")
-            for filename in plot_files:
-                f.write(f"![{filename}]({filename})\n\n")
+    if plot_files:
+        report_parts.append("\n\n## Visual Artifacts\n")
+        for filename in plot_files:
+            report_parts.append(f"![{filename}]({filename})\n\n")
 
-        f.write(f"\n---\n\n{AUDIT_APPENDIX_MARKER}\n\n")
-        f.write("## Detailed Audit & Provenance\n\n")
+    report_parts.append(f"\n---\n\n{AUDIT_APPENDIX_MARKER}\n\n")
+    report_parts.append("## Detailed Audit & Provenance\n\n")
 
-        f.write("### 1. User Directive & Raw Metadata\n")
-        f.write(f"**Directive:** {directive}\n\n")
-        f.write("#### Extracted Metadata:\n")
-        f.write("```json\n")
-        f.write(state_data.get("raw_metadata", "{}"))
-        f.write("\n```\n\n")
+    report_parts.append("### 1. User Directive & Raw Metadata\n")
+    report_parts.append(f"**Directive:** {directive}\n\n")
+    report_parts.append("#### Extracted Metadata:\n")
+    report_parts.append("```json\n")
+    report_parts.append(state_data.get("raw_metadata", "{}"))
+    report_parts.append("\n```\n\n")
 
-        f.write("### 2. Analysis Plan Executed\n")
-        f.write(state_data.get("analysis_plan", "No plan generated."))
-        f.write("\n\n")
+    report_parts.append("### 2. Analysis Plan Executed\n")
+    report_parts.append(state_data.get("analysis_plan", "No plan generated."))
+    report_parts.append("\n\n")
 
-        if rag_history:
-            f.write("### 3. RAG Retrieval Audit Log\n")
-            f.write(
-                "The following scientific findings and API references were "
-                "retrieved during the session:\n\n"
+    if rag_history:
+        report_parts.append("### 3. RAG Retrieval Audit Log\n")
+        report_parts.append(
+            "The following scientific findings and API references were "
+            "retrieved during the session:\n\n"
+        )
+        for idx, item in enumerate(rag_history):
+            report_parts.append(f"#### Query {idx + 1}: `{item.get('query', '')}`\n")
+            report_parts.append(f"- **Paradigm**: {item.get('paradigm', 'N/A')}\n")
+            report_parts.append(f"- **Target Collection**: {item.get('target', 'both')}\n\n")
+            report_parts.append(
+                "<details>\n<summary>Click to view retrieved reference text"
+                "</summary>\n\n"
             )
-            for idx, item in enumerate(rag_history):
-                f.write(f"#### Query {idx + 1}: `{item.get('query', '')}`\n")
-                f.write(f"- **Paradigm**: {item.get('paradigm', 'N/A')}\n")
-                f.write(f"- **Target Collection**: {item.get('target', 'both')}\n\n")
-                f.write(
-                    "<details>\n<summary>Click to view retrieved reference text"
-                    "</summary>\n\n"
-                )
-                f.write(item.get("results", "No results returned."))
-                f.write("\n\n</details>\n\n")
+            report_parts.append(item.get("results", "No results returned."))
+            report_parts.append("\n\n</details>\n\n")
 
-        if executed_code_blocks:
-            f.write("### 4. Code Execution Trace\n")
-            f.write(
-                "Below is the sequence of Python scripts executed inside "
-                "the Docker Sandbox:\n\n"
+    if executed_code_blocks:
+        report_parts.append("### 4. Code Execution Trace\n")
+        report_parts.append(
+            "Below is the sequence of Python scripts executed inside "
+            "the Docker Sandbox:\n\n"
+        )
+        for idx, block in enumerate(executed_code_blocks):
+            status_str = (
+                "❌ Failed" if block.get("error", False) else "✅ Success"
             )
-            for idx, block in enumerate(executed_code_blocks):
-                status_str = (
-                    "❌ Failed" if block.get("error", False) else "✅ Success"
-                )
-                iteration = block.get("iteration")
-                iter_suffix = f" [Iteration {iteration}]" if iteration else ""
-                f.write(f"#### Block {idx + 1}{iter_suffix} ({status_str})\n")
-                f.write("```python\n")
-                f.write(block.get("code", ""))
-                f.write("\n```\n")
-                f.write("##### Output logs:\n")
-                f.write("```\n")
-                f.write(block.get("logs", "").strip() or "No output.")
-                f.write("\n```\n\n")
+            iteration = block.get("iteration")
+            iter_suffix = f" [Iteration {iteration}]" if iteration else ""
+            report_parts.append(f"#### Block {idx + 1}{iter_suffix} ({status_str})\n")
+            report_parts.append("```python\n")
+            report_parts.append(block.get("code", ""))
+            report_parts.append("\n```\n")
+            report_parts.append("##### Output logs:\n")
+            report_parts.append("```\n")
+            report_parts.append(block.get("logs", "").strip() or "No output.")
+            report_parts.append("\n```\n\n")
 
+    report_path = store.write_text(thread_id, "final_report.md", "".join(report_parts))
     logger.info("Report saved to %s", report_path)
 
     # --- Save structured run memory ---
-    memory_path = os.path.join(output_dir, "run_memory.json")
+    memory_path: Optional[str] = (
+        os.path.join(output_dir, "run_memory.json") if is_local else None
+    )
     try:
         try:
             raw_meta_parsed = json.loads(state_data.get("raw_metadata", "{}"))
@@ -389,8 +434,11 @@ def finalize_run(
                 "plots": [f"output/{thread_id}/{fn}" for fn in plot_files],
             },
         }
-        with open(memory_path, "w", encoding="utf-8") as f_mem:
-            json.dump(run_memory, f_mem, indent=2)
+        memory_path = store.write_text(
+            thread_id,
+            "run_memory.json",
+            json.dumps(run_memory, indent=2),
+        )
         logger.info("Saved run memory to %s", memory_path)
     except Exception as e:
         logger.error("Failed to save run memory: %s", e)

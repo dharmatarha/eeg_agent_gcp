@@ -232,6 +232,8 @@ cat <<'EOF' > /tmp/eeg-gcs-cors.json
       "Content-Type",
       "Content-Length",
       "ETag",
+      "Location",
+      "Range",
       "x-goog-resumable"
     ],
     "maxAgeSeconds": 3600

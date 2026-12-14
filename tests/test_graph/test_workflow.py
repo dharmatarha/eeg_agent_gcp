@@ -517,3 +517,39 @@ def test_get_default_checkpointer_postgres_caches_and_closes():
         close_default_checkpointer(dsn)
         mock_pool.close.assert_called_once()
 
+
+def test_executor_node_offloads_plots_when_gcs_output_enabled(monkeypatch):
+    import base64
+    import json
+    from langchain_core.messages import ToolMessage
+
+    raw_png = b"\x89PNG\r\n\x1a\noffload-test"
+    msg = MagicMock(spec=ToolMessage)
+    msg.type = "tool"
+    msg.name = "stateful_jupyter_exec"
+    msg.content = json.dumps({
+        "logs": "ok",
+        "images": [base64.b64encode(raw_png).decode("ascii")],
+        "error": False,
+    })
+
+    mock_agent = MagicMock()
+    mock_agent.invoke.return_value = {"messages": [msg]}
+    mock_store = MagicMock()
+
+    monkeypatch.setenv("GCS_OUTPUT_BUCKET", "eeg-out-bucket")
+    with patch("src.graph.workflow.get_executor_agent", return_value=mock_agent), \
+         patch("src.graph.workflow.get_artifact_store", return_value=mock_store):
+        result = executor_node(
+            {"analysis_plan": "Plan", "retry_count": 0},
+            config={"configurable": {"thread_id": "run_gcs_offload"}},
+        )
+
+    assert result["generated_plots"] == ["artifact:plot_1.png"]
+    mock_store.write_bytes.assert_called_once_with(
+        "run_gcs_offload",
+        "plot_1.png",
+        raw_png,
+        content_type="image/png",
+    )
+

@@ -5,18 +5,32 @@
  */
 
 import { useEffect, useState } from "react";
+import { resolvePlotSrc } from "@/lib/api";
 
 interface PlotGalleryProps {
-  base64: string;
+  base64?: string;
+  url?: string;
   index: number;
 }
 
-export function PlotGallery({ base64, index }: PlotGalleryProps) {
+export function PlotGallery({ base64, url, index }: PlotGalleryProps) {
   const [fullscreen, setFullscreen] = useState(false);
-  const trimmed = base64.trim();
-  const src = /^data:image\/[^;]+;base64,/i.test(trimmed)
-    ? trimmed
-    : `data:image/png;base64,${trimmed}`;
+  let src = "";
+  if (url && url.trim()) {
+    src = resolvePlotSrc(url);
+  } else if (base64 && base64.trim()) {
+    const trimmed = base64.trim();
+    if (
+      /^data:image\/[^;]+;base64,/i.test(trimmed) ||
+      trimmed.startsWith("/api/") ||
+      trimmed.startsWith("http://") ||
+      trimmed.startsWith("https://")
+    ) {
+      src = resolvePlotSrc(trimmed);
+    } else {
+      src = `data:image/png;base64,${trimmed}`;
+    }
+  }
 
   useEffect(() => {
     if (!fullscreen) return;

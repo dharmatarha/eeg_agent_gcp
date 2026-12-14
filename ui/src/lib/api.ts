@@ -7,11 +7,16 @@ import type {
   CreateRunRequest,
   CreateRunResponse,
   RunSummary,
+  SignedUploadDescriptor,
+  UploadProgress,
+  UploadUrlsRequest,
+  UploadUrlsResponse,
 } from "./types";
 
 export interface RunStateResponse {
   run_id: string;
   name?: string | null;
+  created_by?: string | null;
   summary?: string | null;
   phase: string;
   state?: {
@@ -182,11 +187,265 @@ export async function regenerateRunSummary(
   });
 }
 
-/** Fetch lightweight auth config (whether deleting runs requires an admin key). */
+/** Fetch lightweight auth config (admin gate + Cloud IAP identity metadata). */
 export async function getAuthConfig(): Promise<{
   delete_requires_admin_key: boolean;
+  admin_key_enabled?: boolean;
+  iap_admin_enabled?: boolean;
+  current_user_email?: string | null;
+  is_admin?: boolean;
 }> {
   return fetchJson("/api/config/auth");
+}
+
+/** Resolve a backend plot URL or raw data URL for rendering in <img> tags. */
+export function resolvePlotSrc(urlOrPath: string): string {
+  const trimmed = urlOrPath.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith("http://") ||
+    trimmed.startsWith("https://") ||
+    trimmed.startsWith("data:")
+  ) {
+    return trimmed;
+  }
+  const apiUrl = getApiUrl();
+  return `${apiUrl}${trimmed.startsWith("/") ? trimmed : `/${trimmed}`}`;
+}
+
+/** Request GCS V4 Signed Upload URLs from the backend. */
+export async function requestUploadUrls(
+  req: UploadUrlsRequest
+): Promise<UploadUrlsResponse> {
+  return fetchJson<UploadUrlsResponse>("/api/data/upload-urls", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+function isHiddenOrIgnoredUploadPath(relPath: string): boolean {
+  const clean = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!clean) return true;
+  const parts = clean.split("/");
+  return parts.some(
+    (part) =>
+      !part ||
+      part === "." ||
+      part === ".." ||
+      part.startsWith(".") ||
+      part.toLowerCase() === "thumbs.db"
+  );
+}
+
+function uploadBlobWithPut(
+  url: string,
+  file: File,
+  headers: Record<string, string>,
+  onBytesDelta: (delta: number) => void
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let reported = 0;
+    xhr.open("PUT", url, true);
+    for (const [key, value] of Object.entries(headers)) {
+      xhr.setRequestHeader(key, value);
+    }
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable) {
+        const delta = Math.max(0, ev.loaded - reported);
+        reported = ev.loaded;
+        if (delta > 0) onBytesDelta(delta);
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        if (file.size > reported) {
+          onBytesDelta(file.size - reported);
+        }
+        resolve();
+      } else {
+        reject(new Error(`GCS upload failed (${xhr.status}) for ${file.name}`));
+      }
+    };
+    xhr.onerror = () => {
+      reject(new Error(`Network error uploading ${file.name} to GCS`));
+    };
+    xhr.send(file);
+  });
+}
+
+const RESUMABLE_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MiB (multiple of 256 KiB)
+
+async function uploadBlobResumable(
+  descriptor: SignedUploadDescriptor,
+  file: File,
+  onBytesDelta: (delta: number) => void
+): Promise<void> {
+  const initRes = await fetch(descriptor.upload_url, {
+    method: "POST",
+    headers: descriptor.required_headers,
+  });
+  if (!initRes.ok) {
+    throw new Error(
+      `Failed to initiate resumable upload (${initRes.status}) for ${file.name}`
+    );
+  }
+  const sessionUrl = initRes.headers.get("Location");
+  if (!sessionUrl) {
+    throw new Error(
+      `Missing Location header from GCS resumable upload initiation for ${file.name}`
+    );
+  }
+
+  const total = file.size;
+  if (total === 0) {
+    const emptyRes = await fetch(sessionUrl, {
+      method: "PUT",
+      headers: {
+        "Content-Type":
+          descriptor.required_headers["Content-Type"] ||
+          "application/octet-stream",
+        "Content-Range": "bytes */0",
+      },
+      body: file,
+    });
+    if (!emptyRes.ok) {
+      throw new Error(
+        `Failed uploading empty file ${file.name} (${emptyRes.status})`
+      );
+    }
+    return;
+  }
+
+  let offset = 0;
+  while (offset < total) {
+    const end = Math.min(offset + RESUMABLE_CHUNK_BYTES, total);
+    const chunk = file.slice(offset, end);
+    const isFinalChunk = end === total;
+    const chunkRes = await fetch(sessionUrl, {
+      method: "PUT",
+      headers: {
+        "Content-Range": `bytes ${offset}-${end - 1}/${total}`,
+      },
+      body: chunk,
+    });
+
+    if (isFinalChunk) {
+      if (!chunkRes.ok) {
+        throw new Error(
+          `Resumable upload final chunk failed (${chunkRes.status}) for ${file.name}`
+        );
+      }
+    } else if (chunkRes.status !== 308 && !chunkRes.ok) {
+      throw new Error(
+        `Resumable upload chunk failed (${chunkRes.status}) for ${file.name}`
+      );
+    }
+
+    onBytesDelta(end - offset);
+    offset = end;
+  }
+}
+
+export interface LocalUploadItem {
+  file: File;
+  relativePath: string;
+}
+
+/**
+ * Upload one or more local files (or a BIDS directory tree) directly to GCS
+ * using backend-signed V4 URLs, returning uploaded object relative paths.
+ */
+export async function uploadFilesToGcs(
+  items: LocalUploadItem[],
+  options?: {
+    datasetPrefix?: string;
+    onProgress?: (progress: UploadProgress) => void;
+    concurrency?: number;
+  }
+): Promise<string[]> {
+  const cleanItems = items
+    .map((item) => ({
+      file: item.file,
+      relativePath: item.relativePath.replace(/\\/g, "/").replace(/^\/+/, ""),
+    }))
+    .filter((item) => !isHiddenOrIgnoredUploadPath(item.relativePath));
+
+  if (cleanItems.length === 0) {
+    throw new Error("No valid non-hidden files selected for upload.");
+  }
+
+  const totalFiles = cleanItems.length;
+  const totalBytes = cleanItems.reduce((sum, item) => sum + item.file.size, 0);
+  let completedFiles = 0;
+  let uploadedBytes = 0;
+
+  const emitProgress = (currentFile?: string) => {
+    options?.onProgress?.({
+      completedFiles,
+      totalFiles,
+      uploadedBytes: Math.min(uploadedBytes, totalBytes),
+      totalBytes,
+      currentFile,
+    });
+  };
+  emitProgress(cleanItems[0]?.relativePath);
+
+  const SIGN_BATCH_SIZE = 200;
+  const signedTasks: Array<{
+    item: (typeof cleanItems)[number];
+    descriptor: SignedUploadDescriptor;
+  }> = [];
+
+  for (let i = 0; i < cleanItems.length; i += SIGN_BATCH_SIZE) {
+    const slice = cleanItems.slice(i, i + SIGN_BATCH_SIZE);
+    const resp = await requestUploadUrls({
+      dataset_prefix: options?.datasetPrefix?.trim() || undefined,
+      files: slice.map(({ file, relativePath }) => ({
+        relative_path: relativePath,
+        content_type: file.type || "application/octet-stream",
+        size_bytes: file.size,
+      })),
+    });
+    resp.uploads.forEach((descriptor, idx) => {
+      signedTasks.push({ item: slice[idx], descriptor });
+    });
+  }
+
+  const concurrency = Math.max(1, Math.min(options?.concurrency ?? 4, 8));
+  let cursor = 0;
+
+  const worker = async () => {
+    while (cursor < signedTasks.length) {
+      const taskIdx = cursor++;
+      const { item, descriptor } = signedTasks[taskIdx];
+      emitProgress(descriptor.relative_path);
+      const onBytesDelta = (delta: number) => {
+        uploadedBytes += delta;
+        emitProgress(descriptor.relative_path);
+      };
+      if (descriptor.resumable || descriptor.method === "POST") {
+        await uploadBlobResumable(descriptor, item.file, onBytesDelta);
+      } else {
+        await uploadBlobWithPut(
+          descriptor.upload_url,
+          item.file,
+          descriptor.required_headers,
+          onBytesDelta
+        );
+      }
+      completedFiles += 1;
+      emitProgress(descriptor.relative_path);
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, signedTasks.length) }, () =>
+      worker()
+    )
+  );
+
+  return signedTasks.map((t) => t.descriptor.relative_path);
 }
 
 /** Get the WebSocket URL for streaming a run (optionally resuming after `lastSeq`). */

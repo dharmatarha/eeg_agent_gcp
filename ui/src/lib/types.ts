@@ -19,7 +19,14 @@ export type ServerEvent =
       error: boolean;
       seq?: number;
     }
-  | { type: "plot"; index: number; base64: string; seq?: number }
+  | {
+      type: "plot";
+      index: number;
+      base64?: string;
+      url?: string;
+      filename?: string;
+      seq?: number;
+    }
   | {
       type: "critic_verdict";
       approved: boolean;
@@ -83,6 +90,46 @@ export interface FileTreeNode {
 export interface BrowseResponse {
   data_dir: string;
   tree: FileTreeNode[];
+  source?: "gcs" | "local";
+  gcs_upload_enabled?: boolean;
+  bucket?: string;
+}
+
+export interface UploadFileSpec {
+  relative_path: string;
+  content_type?: string;
+  size_bytes?: number;
+  resumable?: boolean;
+}
+
+export interface SignedUploadDescriptor {
+  relative_path: string;
+  object_name: string;
+  gcs_uri: string;
+  upload_url: string;
+  method: "PUT" | "POST";
+  resumable: boolean;
+  required_headers: Record<string, string>;
+}
+
+export interface UploadUrlsRequest {
+  dataset_prefix?: string;
+  files: UploadFileSpec[];
+}
+
+export interface UploadUrlsResponse {
+  bucket: string;
+  prefix: string;
+  expires_in_seconds: number;
+  uploads: SignedUploadDescriptor[];
+}
+
+export interface UploadProgress {
+  completedFiles: number;
+  totalFiles: number;
+  uploadedBytes: number;
+  totalBytes: number;
+  currentFile?: string;
 }
 
 export interface RunSummary {
@@ -94,6 +141,7 @@ export interface RunSummary {
   data_path?: string;
   name?: string | null;
   summary?: string | null;
+  created_by?: string | null;
 }
 
 export interface CreateRunRequest {
@@ -109,6 +157,7 @@ export interface CreateRunResponse {
   container_data_path: string;
   is_bids: boolean;
   name?: string | null;
+  created_by?: string | null;
 }
 
 // ---------------------------------------------------------------------------

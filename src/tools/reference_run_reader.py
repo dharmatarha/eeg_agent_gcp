@@ -3,6 +3,7 @@ import json
 import logging
 from langchain_core.tools import tool
 from src.web.db import get_default_db_target, is_postgres_target, resolve_run_id
+from src.web.storage import get_artifact_store, is_gcs_output_enabled
 
 logger = logging.getLogger("eeg_agent.tools.reference_run_reader")
 
@@ -28,6 +29,25 @@ def read_reference_run_file(filename: str, reference_thread_id: str) -> str:
             resolved_id = resolve_run_id(db_target, reference_thread_id) or reference_thread_id
     except Exception as e:
         logger.debug("Could not resolve reference run identifier '%s': %s", reference_thread_id, e)
+
+    if is_gcs_output_enabled():
+        store = get_artifact_store()
+        try:
+            if not store.exists(resolved_id, filename):
+                return json.dumps({"error": f"File not found: {filename} in reference run {reference_thread_id}"})
+            content = store.read_text(resolved_id, filename)
+            return json.dumps({
+                "filename": filename,
+                "reference_thread_id": resolved_id,
+                "content": content,
+            }, indent=2)
+        except ValueError:
+            return json.dumps({"error": "Access denied: Path is outside the output directory."})
+        except FileNotFoundError:
+            return json.dumps({"error": f"File not found: {filename} in reference run {reference_thread_id}"})
+        except Exception as e:
+            logger.error("Failed to read reference run file from GCS: %s", e)
+            return json.dumps({"error": f"Failed to read file: {e}"})
 
     output_dir = os.path.realpath(os.path.abspath(os.path.join(project_root, "output")))
     file_path = os.path.realpath(os.path.abspath(os.path.join(output_dir, resolved_id, filename)))

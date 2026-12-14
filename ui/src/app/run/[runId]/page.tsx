@@ -65,6 +65,7 @@ function SessionContent() {
     plots,
     messages,
     runName,
+    runCreatedBy,
     runSummary,
     runDataPath,
     runApproved,
@@ -417,6 +418,7 @@ function SessionContent() {
               <RunSummaryCard
                 runId={effectiveRunId}
                 runName={runName}
+                createdBy={runCreatedBy}
                 summary={runSummary}
                 phase={phase === "failed" ? "failed" : "completed"}
                 dataPath={runDataPath}
@@ -481,7 +483,8 @@ function SessionContent() {
                   {plots.map((plot) => (
                     <PlotGallery
                       key={plot.id}
-                      base64={plot.metadata?.base64 as string}
+                      base64={plot.metadata?.base64 as string | undefined}
+                      url={plot.metadata?.url as string | undefined}
                       index={plot.metadata?.index as number}
                     />
                   ))}

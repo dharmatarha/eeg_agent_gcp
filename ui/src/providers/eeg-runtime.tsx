@@ -39,6 +39,7 @@ import type { EegMessage, RunPhase, ServerEvent } from "@/lib/types";
 interface EegSessionContext {
   runId: string | null;
   runName: string | null;
+  runCreatedBy: string | null;
   runSummary: string | null;
   runDataPath: string | null;
   runApproved: boolean | null;
@@ -64,6 +65,7 @@ interface EegSessionContext {
 const SessionCtx = createContext<EegSessionContext>({
   runId: null,
   runName: null,
+  runCreatedBy: null,
   runSummary: null,
   runDataPath: null,
   runApproved: null,
@@ -164,12 +166,17 @@ function buildHydratedMessages(runState: RunStateResponse): {
 
   if (runState.state?.generated_plots) {
     runState.state.generated_plots.forEach((plot, idx) => {
+      const isUrl =
+        typeof plot === "string" &&
+        (plot.startsWith("/api/") ||
+          plot.startsWith("http://") ||
+          plot.startsWith("https://"));
       hydrated.push({
         id: nextId(),
         role: "assistant",
         type: "plot",
         content: `Plot ${idx + 1}`,
-        metadata: { base64: plot, index: idx },
+        metadata: isUrl ? { url: plot, index: idx } : { base64: plot, index: idx },
         timestamp: now,
       });
     });
@@ -235,6 +242,7 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
   const [phase, setPhase] = useState<RunPhase | null>(null);
   const [runId, setRunId] = useState<string | null>(null);
   const [runName, setRunName] = useState<string | null>(null);
+  const [runCreatedBy, setRunCreatedBy] = useState<string | null>(null);
   const [runSummary, setRunSummary] = useState<string | null>(null);
   const [runDataPath, setRunDataPath] = useState<string | null>(null);
   const [runApproved, setRunApproved] = useState<boolean | null>(null);
@@ -374,6 +382,7 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
         ? (runState.memory as Record<string, unknown>)
         : null;
     setRunName(runState.name ?? null);
+    setRunCreatedBy(runState.created_by ?? null);
     setRunSummary(runState.summary ?? null);
     setRunDataPath(runState.state?.data_path ?? null);
     setRunApproved(
@@ -486,8 +495,13 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
             id,
             role: "assistant",
             type: "plot",
-            content: `Plot ${event.index + 1}`,
-            metadata: { base64: event.base64, index: event.index },
+            content: event.filename || `Plot ${event.index + 1}`,
+            metadata: {
+              base64: event.base64,
+              url: event.url,
+              filename: event.filename,
+              index: event.index,
+            },
             timestamp: now,
           });
           break;
@@ -708,6 +722,7 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
       terminalPhaseRef.current = false;
       activeRunIdRef.current = newRunId;
       setPlanRejected(false);
+      setRunCreatedBy(null);
       setIsConnected(false);
       setRunId(newRunId);
 
@@ -908,6 +923,7 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
   const sessionCtx: EegSessionContext = {
     runId,
     runName,
+    runCreatedBy,
     runSummary,
     runDataPath,
     runApproved,

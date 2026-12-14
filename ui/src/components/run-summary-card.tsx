@@ -20,6 +20,7 @@ import { regenerateRunSummary } from "@/lib/api";
 interface RunSummaryCardProps {
   runId: string;
   runName: string | null;
+  createdBy?: string | null;
   summary: string | null;
   phase: "completed" | "failed";
   dataPath: string | null;
@@ -35,6 +36,7 @@ interface RunSummaryCardProps {
 export function RunSummaryCard({
   runId,
   runName,
+  createdBy,
   summary,
   phase,
   dataPath,
@@ -88,8 +90,12 @@ export function RunSummaryCard({
                 </span>
               )}
             </div>
-            {runName && (
-              <p className="text-xs font-mono text-slate-400 mt-1">{runId}</p>
+            {(runName || createdBy) && (
+              <p className="text-xs font-mono text-slate-400 mt-1">
+                {runName ? runId : ""}
+                {runName && createdBy ? " • " : ""}
+                {createdBy ? `by ${createdBy}` : ""}
+              </p>
             )}
           </div>
 

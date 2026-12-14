@@ -29,7 +29,7 @@ from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from src.graph.workflow import build_workflow, close_default_checkpointer
@@ -46,6 +46,21 @@ from src.web.auth import (
     extract_iap_user_email,
     get_iap_admin_emails,
     is_admin_authorized,
+)
+from src.web.storage import (
+    GcsArtifactStore,
+    LocalArtifactStore,
+    RunArtifactStore,
+    decode_base64_image,
+    get_artifact_store,
+    is_gcs_output_enabled,
+    parse_plot_artifact_ref,
+)
+from src.web.gcs_data import (
+    generate_upload_urls,
+    get_gcs_data_bucket,
+    get_gcs_data_prefix,
+    list_gcs_data_tree,
 )
 from src.web.db import (
     init_db,
@@ -70,10 +85,17 @@ class AgentProgressCallbackHandler(BaseCallbackHandler):
     LangChain callback handler that intercepts tool starts/ends, LLM starts/ends,
     and streams real-time status and artifact events back to the client.
     """
-    def __init__(self, run_id: str, loop: asyncio.AbstractEventLoop, broadcast_func):
+    def __init__(
+        self,
+        run_id: str,
+        loop: asyncio.AbstractEventLoop,
+        broadcast_func,
+        artifact_store: Optional[RunArtifactStore] = None,
+    ):
         self.run_id = run_id
         self.loop = loop
         self.broadcast_func = broadcast_func
+        self.artifact_store = artifact_store
         self.tool_inputs = {}
         self.code_block_index = 0
         self.plot_index = 0
@@ -229,13 +251,42 @@ class AgentProgressCallbackHandler(BaseCallbackHandler):
                 })
                 self.code_block_index += 1
 
-                # Broadcast plots immediately
+                # Broadcast plots (offloading to GCS when enabled to keep event_log lightweight)
                 for img in images:
-                    self._broadcast({
-                        "type": "plot",
-                        "index": self.plot_index,
-                        "base64": img,
-                    })
+                    if isinstance(self.artifact_store, GcsArtifactStore):
+                        filename = f"plot_stream_{self.plot_index + 1}.png"
+                        try:
+                            png_bytes = decode_base64_image(str(img))
+                            self.artifact_store.write_bytes(
+                                self.run_id,
+                                filename,
+                                png_bytes,
+                                content_type="image/png",
+                            )
+                            self._broadcast({
+                                "type": "plot",
+                                "index": self.plot_index,
+                                "filename": filename,
+                                "url": f"/api/runs/{self.run_id}/plots/{filename}",
+                            })
+                        except Exception as e:
+                            logger.warning(
+                                "Failed to upload streamed plot %d for %s; falling back to inline payload: %s",
+                                self.plot_index,
+                                self.run_id,
+                                e,
+                            )
+                            self._broadcast({
+                                "type": "plot",
+                                "index": self.plot_index,
+                                "base64": img,
+                            })
+                    else:
+                        self._broadcast({
+                            "type": "plot",
+                            "index": self.plot_index,
+                            "base64": img,
+                        })
                     self.plot_index += 1
 
                 self._broadcast({
@@ -311,6 +362,11 @@ def _get_db_target() -> str:
     return env_db if env_db else DB_PATH
 
 
+def _get_artifact_store() -> RunArtifactStore:
+    """Return the active run artifact store (GCS when `GCS_OUTPUT_BUCKET` is set, else local disk)."""
+    return get_artifact_store(OUTPUT_DIR)
+
+
 def _get_data_dir() -> str:
     """Return the active data directory, honoring runtime EEG_DATA_DIR updates or test patches."""
     if DATA_DIR != _INITIAL_DATA_DIR:
@@ -320,10 +376,11 @@ def _get_data_dir() -> str:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Initialize database schema, synchronize past runs, and reconcile interrupted runs on startup
+    # Initialize database schema, synchronize past local runs, and reconcile interrupted runs on startup
     db_target = _get_db_target()
     init_db(db_target)
-    sync_past_runs(db_target, OUTPUT_DIR)
+    if not is_gcs_output_enabled():
+        sync_past_runs(db_target, OUTPUT_DIR)
     mark_interrupted_runs(db_target)
     try:
         yield
@@ -463,6 +520,26 @@ class FileTreeNode(BaseModel):
     children: Optional[list] = None  # for directories
 
 
+class UploadFileSpec(BaseModel):
+    relative_path: str = Field(..., description="Relative POSIX path inside the dataset root")
+    content_type: Optional[str] = Field(
+        "application/octet-stream", description="MIME Content-Type for the upload request"
+    )
+    size_bytes: Optional[int] = Field(None, ge=0, description="File size in bytes")
+    resumable: Optional[bool] = Field(
+        None, description="Force resumable upload session instead of auto threshold"
+    )
+
+
+class UploadUrlsRequest(BaseModel):
+    dataset_prefix: Optional[str] = Field(
+        None, description="Optional top-level folder prefix for uploaded files"
+    )
+    files: list[UploadFileSpec] = Field(
+        ..., min_length=1, description="List of files requiring V4 Signed Upload URLs"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Helper functions
 # ---------------------------------------------------------------------------
@@ -551,34 +628,29 @@ def _resolve_safe_run_dir(resolved_id: str) -> str:
 def _load_reference_memory(ref_run_id: str) -> Optional[dict]:
     """Load run_memory.json for a previous run (accepts run_id or run name), or None if not found."""
     resolved_id = resolve_run_id(_get_db_target(), ref_run_id) or ref_run_id
-    output_root = os.path.realpath(os.path.abspath(OUTPUT_DIR))
-    ref_dir = os.path.realpath(os.path.abspath(os.path.join(output_root, resolved_id)))
-    if os.path.commonpath([output_root, ref_dir]) != output_root or ref_dir == output_root:
+    store = _get_artifact_store()
+    try:
+        if not store.exists(resolved_id, "run_memory.json"):
+            return None
+        return json.loads(store.read_text(resolved_id, "run_memory.json"))
+    except (ValueError, FileNotFoundError):
         return None
-    ref_memory_path = os.path.join(ref_dir, "run_memory.json")
-    if not os.path.exists(ref_memory_path):
-        return None
-    with open(ref_memory_path, "r", encoding="utf-8") as f:
-        return json.load(f)
 
 
 def _update_run_memory_fields(run_id: str, updates: dict) -> None:
-    """Update fields inside output/{run_id}/run_memory.json if it exists."""
-    output_root = os.path.realpath(os.path.abspath(OUTPUT_DIR))
-    run_dir = os.path.realpath(os.path.abspath(os.path.join(output_root, run_id)))
-    if os.path.commonpath([output_root, run_dir]) != output_root or run_dir == output_root:
-        return
-    memory_path = os.path.join(run_dir, "run_memory.json")
-    if not os.path.exists(memory_path):
-        return
+    """Update fields inside run_memory.json for `run_id` via the active artifact store."""
+    store = _get_artifact_store()
     try:
-        with open(memory_path, "r", encoding="utf-8") as f:
-            mem = json.load(f)
+        if not store.exists(run_id, "run_memory.json"):
+            return
+        mem = json.loads(store.read_text(run_id, "run_memory.json"))
         mem.update(updates)
-        tmp_path = memory_path + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(mem, f, indent=2)
-        os.replace(tmp_path, memory_path)
+        store.write_text(
+            run_id,
+            "run_memory.json",
+            json.dumps(mem, indent=2),
+            content_type="application/json; charset=utf-8",
+        )
     except Exception as e:
         logger.warning("Failed to update run_memory.json for %s: %s", run_id, e)
 
@@ -647,11 +719,57 @@ def _extract_metadata(data_path: str, container_data_path: str) -> tuple[str, bo
 
 @app.get("/api/data/browse")
 async def browse_data():
-    """Return a recursive directory tree of the data/ directory."""
+    """Return a recursive dataset tree (from GCS List API when configured, else local data/)."""
+    gcs_bucket = get_gcs_data_bucket()
+    if gcs_bucket:
+        tree = await asyncio.to_thread(
+            list_gcs_data_tree,
+            gcs_bucket,
+            get_gcs_data_prefix(),
+        )
+        return JSONResponse(
+            content={
+                "data_dir": "/mnt/data",
+                "tree": tree,
+                "source": "gcs",
+                "gcs_upload_enabled": True,
+                "bucket": gcs_bucket,
+            }
+        )
+
     data_dir = _get_data_dir()
     await asyncio.to_thread(os.makedirs, data_dir, exist_ok=True)
     tree = await asyncio.to_thread(_build_file_tree, data_dir)
-    return JSONResponse(content={"data_dir": "/mnt/data", "tree": tree})
+    return JSONResponse(
+        content={
+            "data_dir": "/mnt/data",
+            "tree": tree,
+            "source": "local",
+            "gcs_upload_enabled": False,
+        }
+    )
+
+
+@app.post("/api/data/upload-urls")
+async def create_data_upload_urls(req: UploadUrlsRequest):
+    """Issue GCS V4 Signed URLs (standard PUT or RESUMABLE session) for direct browser uploads."""
+    gcs_bucket = get_gcs_data_bucket()
+    if not gcs_bucket:
+        raise HTTPException(
+            status_code=503,
+            detail="Direct GCS uploads are disabled (GCS_DATA_BUCKET is not configured).",
+        )
+    try:
+        payload = await asyncio.to_thread(
+            generate_upload_urls,
+            gcs_bucket,
+            [f.model_dump() for f in req.files],
+            dataset_prefix=req.dataset_prefix,
+            prefix=get_gcs_data_prefix(),
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return JSONResponse(content=payload)
 
 
 @app.get("/api/config/auth")
@@ -841,9 +959,15 @@ async def run_execution_loop(run_id: str):
 
         # Build the graph
         logger.info("Building workflow for run %s in background...", run_id)
+        artifact_store = _get_artifact_store()
         graph_app = build_workflow(db_path=db_target)
         loop = asyncio.get_running_loop()
-        cb = AgentProgressCallbackHandler(run_id, loop, broadcast_event)
+        cb = AgentProgressCallbackHandler(
+            run_id,
+            loop,
+            broadcast_event,
+            artifact_store=artifact_store,
+        )
         config = {
             "configurable": {"thread_id": run_id},
             "callbacks": [cb]
@@ -956,8 +1080,9 @@ async def run_execution_loop(run_id: str):
                 update_run_status(db_target, run_id, RunPhase.EXECUTING.value)
                 break
 
-        # Ensure the per-run sandbox output directory exists and kernel is fresh before Phase 3 execution
-        os.makedirs(os.path.join(OUTPUT_DIR, run_id), exist_ok=True)
+        # Ensure the per-run sandbox output directory exists (in local mode) and kernel is fresh before Phase 3 execution
+        if isinstance(artifact_store, LocalArtifactStore):
+            os.makedirs(os.path.join(OUTPUT_DIR, run_id), exist_ok=True)
         await asyncio.to_thread(_prepare_run_kernel)
         entered_phase_3 = True
 
@@ -1021,10 +1146,21 @@ async def run_execution_loop(run_id: str):
                         cb.code_block_index += 1
 
                 if cb.plot_index == 0:
-                    for b64 in plots:
-                        await broadcast_event(
-                            {"type": "plot", "index": cb.plot_index, "base64": b64}
-                        )
+                    for item in plots:
+                        ref_fn = parse_plot_artifact_ref(item)
+                        if ref_fn is not None:
+                            await broadcast_event(
+                                {
+                                    "type": "plot",
+                                    "index": cb.plot_index,
+                                    "filename": ref_fn,
+                                    "url": f"/api/runs/{run_id}/plots/{ref_fn}",
+                                }
+                            )
+                        else:
+                            await broadcast_event(
+                                {"type": "plot", "index": cb.plot_index, "base64": item}
+                            )
                         cb.plot_index += 1
 
                 await broadcast_event(
@@ -1108,6 +1244,7 @@ async def run_execution_loop(run_id: str):
             OUTPUT_DIR,
             run.get("name"),
             created_by=run.get("created_by"),
+            artifact_store=artifact_store,
         )
         await asyncio.to_thread(prune_intermediate_checkpoints, db_target, run_id)
         update_run_status(db_target, run_id, RunPhase.COMPLETED.value, is_approved=result.get("is_approved"))
@@ -1220,7 +1357,9 @@ async def create_run(
         # Load reference run memory if provided (supports run_id or run name)
         reference_run_memory = None
         if req.reference_run_id:
-            reference_run_memory = _load_reference_memory(req.reference_run_id)
+            reference_run_memory = await asyncio.to_thread(
+                _load_reference_memory, req.reference_run_id
+            )
             if reference_run_memory is None:
                 raise HTTPException(
                     status_code=400,
@@ -1333,16 +1472,34 @@ async def rename_run(run_id: str, req: UpdateRunRequest):
     return JSONResponse(content={"run_id": resolved_id, "name": clean_name})
 
 
-def _hydrate_non_active_run_state(db_target: str, resolved_id: str, run_dir: str) -> Optional[dict]:
+def _normalize_state_plots_for_api(resolved_id: str, raw_plots: Any) -> list[str]:
+    """Convert any `artifact:<filename>` refs in state plots to `/api/runs/{id}/plots/{filename}` URLs."""
+    normalized: list[str] = []
+    for item in raw_plots or []:
+        try:
+            ref_fn = parse_plot_artifact_ref(item)
+        except ValueError:
+            ref_fn = None
+        if ref_fn is not None:
+            normalized.append(f"/api/runs/{resolved_id}/plots/{ref_fn}")
+        elif isinstance(item, str):
+            normalized.append(item)
+    return normalized
+
+
+def _hydrate_non_active_run_state(
+    db_target: str,
+    resolved_id: str,
+    store: RunArtifactStore,
+) -> Optional[dict]:
     """Hydrate state payload for a completed or failed run synchronously (run in worker thread)."""
     run_record = get_run_by_id(db_target, resolved_id)
 
-    memory_path = os.path.join(run_dir, "run_memory.json")
-    if os.path.exists(memory_path):
+    has_memory = store.exists(resolved_id, "run_memory.json")
+    if has_memory:
         import base64
 
-        with open(memory_path, "r", encoding="utf-8") as f:
-            memory = json.load(f)
+        memory = json.loads(store.read_text(resolved_id, "run_memory.json"))
 
         state_values = {}
         try:
@@ -1358,46 +1515,62 @@ def _hydrate_non_active_run_state(db_target: str, resolved_id: str, run_dir: str
         except Exception as e:
             logger.error("Failed to retrieve completed run state from DB for run %s: %s", resolved_id, e)
 
+        if state_values and "generated_plots" in state_values:
+            state_values["generated_plots"] = _normalize_state_plots_for_api(
+                resolved_id, state_values.get("generated_plots")
+            )
+
         if not state_values:
-            plots = []
+            plots: list[str] = []
             artifacts = memory.get("artifacts", {})
             plot_paths = artifacts.get("plots", [])
-            real_run_dir = os.path.realpath(os.path.abspath(run_dir))
-            real_output_dir = os.path.realpath(os.path.abspath(OUTPUT_DIR))
-            for p in plot_paths:
-                if not isinstance(p, str) or not p.strip() or os.path.isabs(p):
-                    logger.warning("Skipping disallowed fallback plot path in %s: %r", resolved_id, p)
-                    continue
-                norm_p = p.replace("\\", "/")
-                if norm_p.startswith("output/"):
-                    candidate = os.path.join(real_output_dir, norm_p[len("output/"):])
-                else:
-                    candidate = os.path.join(real_run_dir, norm_p)
-                full_p = os.path.realpath(os.path.abspath(candidate))
-                try:
-                    in_run_dir = os.path.commonpath([real_run_dir, full_p]) == real_run_dir and full_p != real_run_dir
-                except ValueError:
-                    in_run_dir = False
-                if not in_run_dir:
-                    logger.warning("Blocked out-of-bounds fallback plot path in %s: %s", resolved_id, p)
-                    continue
-                if os.path.isfile(full_p):
+            if isinstance(store, LocalArtifactStore):
+                run_dir = _resolve_safe_run_dir(resolved_id)
+                real_run_dir = os.path.realpath(os.path.abspath(run_dir))
+                real_output_dir = os.path.realpath(os.path.abspath(OUTPUT_DIR))
+                for p in plot_paths:
+                    if not isinstance(p, str) or not p.strip() or os.path.isabs(p):
+                        logger.warning("Skipping disallowed fallback plot path in %s: %r", resolved_id, p)
+                        continue
+                    norm_p = p.replace("\\", "/")
+                    if norm_p.startswith("output/"):
+                        candidate = os.path.join(real_output_dir, norm_p[len("output/"):])
+                    else:
+                        candidate = os.path.join(real_run_dir, norm_p)
+                    full_p = os.path.realpath(os.path.abspath(candidate))
                     try:
-                        with open(full_p, "rb") as f_img:
-                            plots.append(base64.b64encode(f_img.read()).decode("utf-8"))
-                    except Exception:
-                        pass
+                        in_run_dir = os.path.commonpath([real_run_dir, full_p]) == real_run_dir and full_p != real_run_dir
+                    except ValueError:
+                        in_run_dir = False
+                    if not in_run_dir:
+                        logger.warning("Blocked out-of-bounds fallback plot path in %s: %s", resolved_id, p)
+                        continue
+                    if os.path.isfile(full_p):
+                        try:
+                            with open(full_p, "rb") as f_img:
+                                plots.append(base64.b64encode(f_img.read()).decode("utf-8"))
+                        except Exception:
+                            pass
+            else:
+                expected_prefix = f"output/{resolved_id}/"
+                for p in plot_paths:
+                    if not isinstance(p, str) or not p.strip() or "\\" in p or p.startswith("/"):
+                        continue
+                    norm_p = p.strip()
+                    rel_fn = norm_p[len(expected_prefix):] if norm_p.startswith(expected_prefix) else norm_p
+                    if "/" in rel_fn or ".." in rel_fn:
+                        continue
+                    if store.exists(resolved_id, rel_fn):
+                        plots.append(f"/api/runs/{resolved_id}/plots/{rel_fn}")
 
             code_blocks = []
-            pipeline_path = os.path.join(run_dir, "analysis_pipeline.py")
-            if os.path.exists(pipeline_path):
+            if store.exists(resolved_id, "analysis_pipeline.py"):
                 try:
-                    with open(pipeline_path, "r", encoding="utf-8") as f_py:
-                        code_blocks.append({
-                            "code": f_py.read(),
-                            "logs": "Pipeline compiled successfully.",
-                            "error": False
-                        })
+                    code_blocks.append({
+                        "code": store.read_text(resolved_id, "analysis_pipeline.py"),
+                        "logs": "Pipeline compiled successfully.",
+                        "error": False,
+                    })
                 except Exception:
                     pass
 
@@ -1450,6 +1623,11 @@ def _hydrate_non_active_run_state(db_target: str, resolved_id: str, run_dir: str
                 }
         except Exception as e:
             logger.debug("Failed to hydrate failed run checkpoint for %s: %s", resolved_id, e)
+
+        if state_values and "generated_plots" in state_values:
+            state_values["generated_plots"] = _normalize_state_plots_for_api(
+                resolved_id, state_values.get("generated_plots")
+            )
 
         state_values.setdefault("user_directive", run_record["directive"])
         state_values.setdefault("data_path", run_record["data_path"])
@@ -1529,16 +1707,46 @@ async def get_run_state(run_id: str):
                     for k, v in state.values.items()
                     if k not in ("reference_run",)  # Skip large fields
                 }
+                if "generated_plots" in result["state"]:
+                    result["state"]["generated_plots"] = _normalize_state_plots_for_api(
+                        resolved_id, result["state"].get("generated_plots")
+                    )
             except Exception:
                 pass
         return JSONResponse(content=result)
 
-    run_dir = _resolve_safe_run_dir(resolved_id)
-    payload = await asyncio.to_thread(_hydrate_non_active_run_state, db_target, resolved_id, run_dir)
+    # Validate run_id safety before touching store
+    _resolve_safe_run_dir(resolved_id)
+    store = _get_artifact_store()
+    payload = await asyncio.to_thread(_hydrate_non_active_run_state, db_target, resolved_id, store)
     if payload is not None:
         return JSONResponse(content=payload)
 
     raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+
+
+def _read_summary_inputs_sync(resolved_id: str, store: RunArtifactStore) -> Optional[tuple[dict, int]]:
+    """Read `run_memory.json` and derive `code_count` via the active artifact store."""
+    if not store.exists(resolved_id, "run_memory.json"):
+        return None
+    memory = json.loads(store.read_text(resolved_id, "run_memory.json"))
+    artifacts = memory.get("artifacts", {})
+    raw_code_count = memory.get("code_block_count")
+    if isinstance(raw_code_count, int):
+        code_count = raw_code_count
+    elif store.exists(resolved_id, "analysis_pipeline.py"):
+        try:
+            pipeline_txt = store.read_text(resolved_id, "analysis_pipeline.py")
+            code_count = sum(
+                1
+                for line in pipeline_txt.splitlines()
+                if line.startswith("# --- ") and "Code Block" in line
+            )
+        except Exception:
+            code_count = 1 if artifacts.get("pipeline_script") else 0
+    else:
+        code_count = 1 if artifacts.get("pipeline_script") else 0
+    return memory, code_count
 
 
 @app.post("/api/runs/{run_id}/summary")
@@ -1546,31 +1754,15 @@ async def regenerate_run_summary(run_id: str):
     """Generate or regenerate a short summary for a completed run."""
     db_target = _get_db_target()
     resolved_id = await asyncio.to_thread(resolve_run_id, db_target, run_id) or run_id
-    run_dir = _resolve_safe_run_dir(resolved_id)
-    memory_path = os.path.join(run_dir, "run_memory.json")
-    if not os.path.exists(memory_path):
+    _resolve_safe_run_dir(resolved_id)
+    store = _get_artifact_store()
+    loaded = await asyncio.to_thread(_read_summary_inputs_sync, resolved_id, store)
+    if loaded is None:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' memory not found.")
 
-    with open(memory_path, "r", encoding="utf-8") as f:
-        memory = json.load(f)
-
+    memory, code_count = loaded
     artifacts = memory.get("artifacts", {})
     plot_count = len(artifacts.get("plots", []))
-    raw_code_count = memory.get("code_block_count")
-    if isinstance(raw_code_count, int):
-        code_count = raw_code_count
-    else:
-        pipeline_path = os.path.join(run_dir, "analysis_pipeline.py")
-        if os.path.exists(pipeline_path):
-            try:
-                with open(pipeline_path, "r", encoding="utf-8") as f_py:
-                    code_count = sum(
-                        1 for line in f_py if line.startswith("# --- ") and "Code Block" in line
-                    )
-            except Exception:
-                code_count = 1 if artifacts.get("pipeline_script") else 0
-        else:
-            code_count = 1 if artifacts.get("pipeline_script") else 0
 
     summary = await asyncio.to_thread(
         generate_run_summary,
@@ -1587,13 +1779,12 @@ async def regenerate_run_summary(run_id: str):
     return JSONResponse(content={"run_id": resolved_id, "summary": summary})
 
 
-def _read_report_sync(db_target: str, resolved_id: str, run_dir: str) -> Optional[dict]:
+def _read_report_sync(db_target: str, resolved_id: str, store: RunArtifactStore) -> Optional[dict]:
     """Read and split final_report.md on a worker thread."""
-    report_path = os.path.join(run_dir, "final_report.md")
-    if not os.path.exists(report_path):
+    try:
+        content = store.read_text(resolved_id, "final_report.md")
+    except (FileNotFoundError, ValueError):
         return None
-    with open(report_path, "r", encoding="utf-8") as f:
-        content = f.read()
     run_record = get_run_by_id(db_target, resolved_id)
     summary = run_record.get("summary") if run_record else None
     primary_report, audit_details = split_report_sections(content, summary=summary)
@@ -1609,8 +1800,9 @@ async def get_run_report(run_id: str):
     """Return the final_report.md content split into primary report and audit details."""
     db_target = _get_db_target()
     resolved_id = await asyncio.to_thread(resolve_run_id, db_target, run_id) or run_id
-    run_dir = _resolve_safe_run_dir(resolved_id)
-    payload = await asyncio.to_thread(_read_report_sync, db_target, resolved_id, run_dir)
+    _resolve_safe_run_dir(resolved_id)
+    store = _get_artifact_store()
+    payload = await asyncio.to_thread(_read_report_sync, db_target, resolved_id, store)
     if payload is None:
         raise HTTPException(status_code=404, detail="Report not found.")
     return JSONResponse(content=payload)
@@ -1626,7 +1818,7 @@ ALLOWED_PLOT_MEDIA_TYPES = {
 
 @app.get("/api/runs/{run_id}/plots/{filename}")
 async def get_run_plot(run_id: str, filename: str):
-    """Serve a saved plot image file for a run."""
+    """Serve a saved plot image file for a run (from local disk or GCS)."""
     # Security: prevent path traversal and restrict to image files
     if "/" in filename or "\\" in filename or ".." in filename:
         raise HTTPException(status_code=400, detail="Invalid filename.")
@@ -1639,12 +1831,26 @@ async def get_run_plot(run_id: str, filename: str):
         )
     resolved_id = await asyncio.to_thread(resolve_run_id, _get_db_target(), run_id) or run_id
     run_dir = _resolve_safe_run_dir(resolved_id)
-    filepath = os.path.realpath(os.path.abspath(os.path.join(run_dir, filename)))
-    if os.path.commonpath([run_dir, filepath]) != run_dir or filepath == run_dir:
+    store = _get_artifact_store()
+    if isinstance(store, LocalArtifactStore):
+        filepath = os.path.realpath(os.path.abspath(os.path.join(run_dir, filename)))
+        if os.path.commonpath([run_dir, filepath]) != run_dir or filepath == run_dir:
+            raise HTTPException(status_code=400, detail="Invalid filename.")
+        if not os.path.exists(filepath):
+            raise HTTPException(status_code=404, detail="Plot not found.")
+        return FileResponse(filepath, media_type=media_type)
+
+    try:
+        img_bytes = await asyncio.to_thread(store.read_bytes, resolved_id, filename)
+    except ValueError:
         raise HTTPException(status_code=400, detail="Invalid filename.")
-    if not os.path.exists(filepath):
+    except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Plot not found.")
-    return FileResponse(filepath, media_type=media_type)
+    return Response(
+        content=img_bytes,
+        media_type=media_type,
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
 
 
 def _accept_hitl_decision(run: dict, decision: Any, feedback: Any) -> tuple[bool, int, str]:
@@ -1724,16 +1930,16 @@ async def delete_run(
     if not allowed:
         raise HTTPException(status_code=403, detail=reason)
 
-    target_dir = _resolve_safe_run_dir(resolved_id)
+    _resolve_safe_run_dir(resolved_id)
+    store = _get_artifact_store()
 
     run_record = await asyncio.to_thread(get_run_by_id, db_target, resolved_id)
-    dir_exists = os.path.isdir(target_dir)
-    if not run_record and not dir_exists:
+    artifact_files = await asyncio.to_thread(store.list_files, resolved_id)
+    if not run_record and not artifact_files:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
 
     await asyncio.to_thread(delete_run_db, db_target, resolved_id)
-    if dir_exists:
-        await asyncio.to_thread(shutil.rmtree, target_dir)
+    await asyncio.to_thread(store.delete_run_artifacts, resolved_id)
 
     return JSONResponse(content={"status": "deleted", "run_id": resolved_id})
 

@@ -10,11 +10,78 @@
  * - Submit button with concurrency guard
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Search, X } from "lucide-react";
-import { browseData, createRun, listRuns } from "@/lib/api";
-import type { FileTreeNode, RunSummary } from "@/lib/types";
+import { FolderUp, RefreshCw, Search, Upload, X } from "lucide-react";
+import {
+  browseData,
+  createRun,
+  listRuns,
+  uploadFilesToGcs,
+  type LocalUploadItem,
+} from "@/lib/api";
+import type { FileTreeNode, RunSummary, UploadProgress } from "@/lib/types";
+
+interface WebkitEntry {
+  isFile: boolean;
+  isDirectory: boolean;
+  name: string;
+}
+
+interface WebkitFileEntry extends WebkitEntry {
+  isFile: true;
+  file: (cb: (f: File) => void, err?: (e: DOMException) => void) => void;
+}
+
+interface WebkitDirectoryReader {
+  readEntries: (
+    cb: (entries: WebkitEntry[]) => void,
+    err?: (e: DOMException) => void
+  ) => void;
+}
+
+interface WebkitDirectoryEntry extends WebkitEntry {
+  isDirectory: true;
+  createReader: () => WebkitDirectoryReader;
+}
+
+async function readAllDirectoryEntries(
+  dirEntry: WebkitDirectoryEntry
+): Promise<WebkitEntry[]> {
+  const reader = dirEntry.createReader();
+  const all: WebkitEntry[] = [];
+  while (true) {
+    const batch = await new Promise<WebkitEntry[]>((resolve, reject) => {
+      reader.readEntries(resolve, reject);
+    });
+    if (!batch.length) break;
+    all.push(...batch);
+  }
+  return all;
+}
+
+async function collectDroppedEntryFiles(
+  entry: WebkitEntry,
+  prefix = ""
+): Promise<LocalUploadItem[]> {
+  const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+  if (entry.isFile) {
+    const file = await new Promise<File>((resolve, reject) => {
+      (entry as WebkitFileEntry).file(resolve, reject);
+    });
+    return [{ file, relativePath: relPath }];
+  }
+  if (entry.isDirectory) {
+    const children = await readAllDirectoryEntries(
+      entry as WebkitDirectoryEntry
+    );
+    const nested = await Promise.all(
+      children.map((child) => collectDroppedEntryFiles(child, relPath))
+    );
+    return nested.flat();
+  }
+  return [];
+}
 
 // ---------------------------------------------------------------------------
 // File tree sub-component
@@ -109,8 +176,18 @@ export function DataIntakeForm() {
   const [tree, setTree] = useState<FileTreeNode[]>([]);
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [loading, setLoading] = useState(true);
+  const [gcsUploadEnabled, setGcsUploadEnabled] = useState(false);
 
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [datasetPrefix, setDatasetPrefix] = useState("");
+  const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [isDraggingData, setIsDraggingData] = useState(false);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+
   const [runName, setRunName] = useState("");
   const [directive, setDirective] = useState("");
   const [referenceRun, setReferenceRun] = useState("");
@@ -118,6 +195,20 @@ export function DataIntakeForm() {
   const [searchResults, setSearchResults] = useState<RunSummary[] | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const el = folderInputRef.current;
+    if (el) {
+      el.webkitdirectory = true;
+      el.setAttribute("directory", "");
+    }
+  }, [gcsUploadEnabled]);
+
+  const refreshTree = useCallback(async () => {
+    const browseResult = await browseData();
+    setTree(browseResult.tree);
+    setGcsUploadEnabled(Boolean(browseResult.gcs_upload_enabled));
+  }, []);
 
   // Fetch data tree and completed runs on mount
   useEffect(() => {
@@ -130,6 +221,7 @@ export function DataIntakeForm() {
           listRuns({ status: "completed" }),
         ]);
         setTree(browseResult.tree);
+        setGcsUploadEnabled(Boolean(browseResult.gcs_upload_enabled));
         setRuns(runList);
         if (refParam) {
           setReferenceRun(refParam);
@@ -142,6 +234,89 @@ export function DataIntakeForm() {
     }
     load();
   }, []);
+
+  const performGcsUpload = useCallback(
+    async (items: LocalUploadItem[]) => {
+      if (items.length === 0) return;
+      setUploading(true);
+      setUploadError(null);
+      setUploadProgress({
+        completedFiles: 0,
+        totalFiles: items.length,
+        uploadedBytes: 0,
+        totalBytes: items.reduce((s, it) => s + it.file.size, 0),
+        currentFile: items[0]?.relativePath,
+      });
+      try {
+        const uploadedPaths = await uploadFilesToGcs(items, {
+          datasetPrefix: datasetPrefix.trim() || undefined,
+          onProgress: setUploadProgress,
+        });
+        await refreshTree();
+        if (uploadedPaths.length > 0) {
+          const first = uploadedPaths[0];
+          const topSegment = first.includes("/") ? first.split("/")[0] : first;
+          setSelectedPath(topSegment);
+        }
+      } catch (e) {
+        setUploadError(
+          e instanceof Error ? e.message : "Failed to upload files to GCS"
+        );
+      } finally {
+        setUploading(false);
+      }
+    },
+    [datasetPrefix, refreshTree]
+  );
+
+  const handleFileSelection = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0) return;
+    const items: LocalUploadItem[] = Array.from(fileList).map((file) => ({
+      file,
+      relativePath:
+        (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
+        file.name,
+    }));
+    e.target.value = "";
+    await performGcsUpload(items);
+  };
+
+  const handleDataDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDraggingData(false);
+    if (!gcsUploadEnabled || uploading) return;
+
+    const dtItems = Array.from(e.dataTransfer.items || []);
+    const entries: WebkitEntry[] = [];
+    for (const item of dtItems) {
+      const getEntry = (
+        item as unknown as { webkitGetAsEntry?: () => WebkitEntry | null }
+      ).webkitGetAsEntry;
+      const entry = typeof getEntry === "function" ? getEntry.call(item) : null;
+      if (entry) {
+        entries.push(entry);
+      }
+    }
+
+    let items: LocalUploadItem[] = [];
+    if (entries.length > 0) {
+      const nested = await Promise.all(
+        entries.map((entry) => collectDroppedEntryFiles(entry))
+      );
+      items = nested.flat();
+    } else if (e.dataTransfer.files.length > 0) {
+      items = Array.from(e.dataTransfer.files).map((file) => ({
+        file,
+        relativePath: file.name,
+      }));
+    }
+    if (items.length > 0) {
+      await performGcsUpload(items);
+    }
+  };
 
   // Debounced backend search for reference runs
   useEffect(() => {
@@ -209,9 +384,131 @@ export function DataIntakeForm() {
     <form onSubmit={handleSubmit} className="space-y-6">
       {/* --- Data Path Browser --- */}
       <div>
-        <label className="block text-sm font-semibold text-slate-300 mb-2">
-          📁 Select EEG Data
-        </label>
+        <div className="flex items-center justify-between gap-2 mb-2">
+          <label className="block text-sm font-semibold text-slate-300">
+            📁 Select EEG Data
+          </label>
+          <button
+            type="button"
+            onClick={() => void refreshTree()}
+            className="flex items-center gap-1 text-xs text-slate-400 hover:text-indigo-300 transition-colors cursor-pointer"
+            title="Refresh dataset list"
+          >
+            <RefreshCw className="w-3 h-3" />
+            Refresh
+          </button>
+        </div>
+
+        {gcsUploadEnabled && (
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDraggingData(true);
+            }}
+            onDragLeave={() => setIsDraggingData(false)}
+            onDrop={(e) => void handleDataDrop(e)}
+            className={`mb-3 rounded-lg border border-dashed p-3 transition-colors ${
+              isDraggingData
+                ? "border-indigo-400 bg-indigo-500/10"
+                : "border-white/15 bg-slate-800/40"
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs text-slate-300">
+                <span className="font-medium text-indigo-300">
+                  Direct GCS Upload
+                </span>{" "}
+                <span className="text-slate-400">
+                  (drop EEG files, archives, or BIDS folders here)
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={datasetPrefix}
+                  onChange={(e) => setDatasetPrefix(e.target.value)}
+                  placeholder="Optional folder prefix"
+                  disabled={uploading}
+                  className="bg-slate-900/70 border border-white/10 rounded px-2.5 py-1 text-xs text-slate-200 placeholder-slate-500 outline-none w-40"
+                />
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  onChange={(e) => void handleFileSelection(e)}
+                  className="hidden"
+                />
+                <input
+                  ref={folderInputRef}
+                  type="file"
+                  multiple
+                  onChange={(e) => void handleFileSelection(e)}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={uploading}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-200 border border-indigo-500/30 text-xs disabled:opacity-50 cursor-pointer"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  Files
+                </button>
+                <button
+                  type="button"
+                  disabled={uploading}
+                  onClick={() => folderInputRef.current?.click()}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-500/30 text-xs disabled:opacity-50 cursor-pointer"
+                >
+                  <FolderUp className="w-3.5 h-3.5" />
+                  BIDS Folder
+                </button>
+              </div>
+            </div>
+
+            {uploading && uploadProgress && (
+              <div className="mt-2.5 space-y-1">
+                <div className="flex items-center justify-between text-[11px] text-slate-300">
+                  <span className="truncate">
+                    Uploading {uploadProgress.currentFile || "files"}...
+                  </span>
+                  <span className="shrink-0 font-mono">
+                    {uploadProgress.completedFiles}/{uploadProgress.totalFiles}{" "}
+                    file(s) •{" "}
+                    {(uploadProgress.uploadedBytes / (1024 * 1024)).toFixed(1)}{" "}
+                    /{" "}
+                    {(uploadProgress.totalBytes / (1024 * 1024)).toFixed(1)}{" "}
+                    MB
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-slate-900 overflow-hidden">
+                  <div
+                    className="h-full bg-indigo-500 transition-all duration-150"
+                    style={{
+                      width: `${
+                        uploadProgress.totalBytes > 0
+                          ? Math.min(
+                              100,
+                              Math.round(
+                                (uploadProgress.uploadedBytes /
+                                  uploadProgress.totalBytes) *
+                                  100
+                              )
+                            )
+                          : 0
+                      }%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {uploadError && (
+              <p className="mt-2 text-xs text-red-400">{uploadError}</p>
+            )}
+          </div>
+        )}
+
         <div className="bg-slate-800/50 rounded-lg border border-white/10 max-h-72 overflow-y-auto p-2">
           {loading ? (
             <div className="flex items-center justify-center py-8">
