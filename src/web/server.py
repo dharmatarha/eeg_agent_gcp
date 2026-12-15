@@ -59,6 +59,7 @@ from src.web.storage import (
     get_artifact_store,
     is_gcs_output_enabled,
     make_iteration_plot_filename,
+    make_plot_artifact_ref,
     parse_plot_artifact_ref,
     record_uploaded_plot,
 )
@@ -111,6 +112,8 @@ class AgentProgressCallbackHandler(BaseCallbackHandler):
         self.executor_iteration = 0
         self.iter_plot_index = 0
         self.saw_chain_events = False
+        self.streamed_code_blocks: list[dict] = []
+        self.streamed_plots: list[str] = []
 
     def _broadcast(self, event: dict):
         if self.loop.is_running():
@@ -135,20 +138,28 @@ class AgentProgressCallbackHandler(BaseCallbackHandler):
     def _parse_tool_output(output: Any) -> dict:
         if isinstance(output, dict):
             return output
+        artifact = getattr(output, "artifact", None)
         raw = output.content if hasattr(output, "content") else output
         if isinstance(raw, dict):
-            return raw
-        if isinstance(raw, list):
-            parts = []
-            for part in raw:
-                if isinstance(part, str):
-                    parts.append(part)
-                elif isinstance(part, dict) and "text" in part:
-                    parts.append(str(part["text"]))
-                else:
-                    parts.append(str(part))
-            raw = "".join(parts)
-        return json.loads(str(raw))
+            parsed = dict(raw)
+        else:
+            if isinstance(raw, list):
+                parts = []
+                for part in raw:
+                    if isinstance(part, str):
+                        parts.append(part)
+                    elif isinstance(part, dict) and "text" in part:
+                        parts.append(str(part["text"]))
+                    else:
+                        parts.append(str(part))
+                raw = "".join(parts)
+            parsed = json.loads(str(raw))
+        if isinstance(parsed, dict) and isinstance(artifact, dict):
+            if isinstance(artifact.get("images"), list) and not parsed.get("images"):
+                parsed["images"] = artifact["images"]
+            if isinstance(artifact.get("logs"), str) and artifact["logs"]:
+                parsed["logs"] = artifact["logs"]
+        return parsed
 
     def on_llm_start(
         self,
@@ -252,7 +263,12 @@ class AgentProgressCallbackHandler(BaseCallbackHandler):
                     else str(input_str)
                 )
 
-                # Broadcast code block immediately
+                # Record & broadcast code block immediately
+                self.streamed_code_blocks.append({
+                    "code": code,
+                    "logs": logs,
+                    "error": bool(error),
+                })
                 self._broadcast({
                     "type": "code_block",
                     "index": self.code_block_index,
@@ -262,7 +278,7 @@ class AgentProgressCallbackHandler(BaseCallbackHandler):
                 })
                 self.code_block_index += 1
 
-                # Broadcast plots (offloading to GCS when enabled using unified canonical filenames)
+                # Record & broadcast plots (offloading to GCS when enabled using unified canonical filenames)
                 for img in images:
                     if isinstance(self.artifact_store, GcsArtifactStore):
                         effective_iter = (
@@ -280,6 +296,7 @@ class AgentProgressCallbackHandler(BaseCallbackHandler):
                                 content_type="image/png",
                             )
                             record_uploaded_plot(self.run_id, filename, png_bytes)
+                            self.streamed_plots.append(make_plot_artifact_ref(filename))
                             self._broadcast({
                                 "type": "plot",
                                 "index": self.plot_index,
@@ -294,12 +311,14 @@ class AgentProgressCallbackHandler(BaseCallbackHandler):
                                 self.run_id,
                                 e,
                             )
+                            self.streamed_plots.append(img)
                             self._broadcast({
                                 "type": "plot",
                                 "index": self.plot_index,
                                 "base64": img,
                             })
                     else:
+                        self.streamed_plots.append(img)
                         self._broadcast({
                             "type": "plot",
                             "index": self.plot_index,
@@ -948,6 +967,51 @@ async def _cancel_active_run(run_id: str, reason: str = "Run cancelled by user."
     return resolved_id
 
 
+def _persist_partial_run_artifacts(
+    graph_app: Any,
+    run_id: str,
+    cb: Optional[AgentProgressCallbackHandler],
+) -> tuple[int, int]:
+    """
+    Persist streamed code blocks and plots into the LangGraph checkpoint on failure/cancel
+    so reloading or switching back to an aborted run preserves partial execution artifacts.
+    Returns (successful_code_count, plot_count).
+    """
+    if graph_app is None or cb is None:
+        return 0, 0
+
+    config = {"configurable": {"thread_id": run_id}}
+    existing_blocks: list[dict] = []
+    existing_plots: list[str] = []
+    try:
+        snapshot = graph_app.get_state(config)
+        if snapshot and snapshot.values:
+            existing_blocks = list(snapshot.values.get("executed_code_blocks") or [])
+            existing_plots = list(snapshot.values.get("generated_plots") or [])
+    except Exception as e:
+        logger.debug("Could not read checkpoint state before partial artifact persist for %s: %s", run_id, e)
+
+    streamed_blocks = list(cb.streamed_code_blocks)
+    streamed_plots = list(cb.streamed_plots)
+    update_payload: dict[str, Any] = {}
+    if len(streamed_blocks) > len(existing_blocks):
+        # executed_code_blocks uses operator.add in AgentState, so only append unseen tail
+        update_payload["executed_code_blocks"] = streamed_blocks[len(existing_blocks):]
+    if len(streamed_plots) > len(existing_plots):
+        update_payload["generated_plots"] = streamed_plots
+
+    if update_payload:
+        try:
+            graph_app.update_state(config, update_payload)
+        except Exception as e:
+            logger.warning("Failed to persist partial run artifacts for %s: %s", run_id, e)
+
+    final_blocks = streamed_blocks if len(streamed_blocks) >= len(existing_blocks) else existing_blocks
+    final_plots = streamed_plots if len(streamed_plots) >= len(existing_plots) else existing_plots
+    ok_code_count = len([b for b in final_blocks if not b.get("error")])
+    return ok_code_count, len(final_plots)
+
+
 async def run_execution_loop(run_id: str):
     """
     Background execution loop for the LangGraph workflow.
@@ -965,6 +1029,8 @@ async def run_execution_loop(run_id: str):
     vm_controller = None
     staged_vm_ip: Optional[str] = None
     lease_task: Optional[asyncio.Task] = None
+    graph_app = None
+    cb: Optional[AgentProgressCallbackHandler] = None
     db_target = _get_db_target()
 
     async def broadcast_event(event: dict):
@@ -1035,6 +1101,7 @@ async def run_execution_loop(run_id: str):
         }
         run["graph_app"] = graph_app
         run["graph_config"] = config
+        run["callback_handler"] = cb
 
         # --- Phase 1 & 2: Planning and HITL Revision Loop ---
         is_first_planning = True
@@ -1464,19 +1531,49 @@ async def run_execution_loop(run_id: str):
 
     except (asyncio.CancelledError, VmCancelledError):
         logger.warning("Run %s background task was cancelled.", run_id)
+        ok_code_count, plot_count = await asyncio.to_thread(
+            _persist_partial_run_artifacts, graph_app, run_id, cb
+        )
+        fallback_summary = build_fallback_summary(
+            directive=run["directive"],
+            data_path=run["container_data_path"],
+            is_approved=None,
+            code_count=ok_code_count,
+            plot_count=plot_count,
+        )
+        run["summary"] = fallback_summary
+        await asyncio.to_thread(update_run_summary, db_target, run_id, fallback_summary)
         await asyncio.to_thread(
             update_run_status, db_target, run_id, RunPhase.FAILED.value, failure_reason="cancelled"
         )
         if not run.get("cancelled"):
             try:
                 await broadcast_event(
-                    {"type": "cancelled", "thread_id": run_id, "message": "Run execution cancelled."}
+                    {
+                        "type": "cancelled",
+                        "thread_id": run_id,
+                        "message": "Run execution cancelled.",
+                        "summary": fallback_summary,
+                        "timestamp": run.get("timestamp"),
+                    }
                 )
             except Exception:
                 pass
     except Exception as e:
         logger.error("Run %s failed: %s", run_id, e, exc_info=True)
         run["error"] = str(e)
+        ok_code_count, plot_count = await asyncio.to_thread(
+            _persist_partial_run_artifacts, graph_app, run_id, cb
+        )
+        fallback_summary = build_fallback_summary(
+            directive=run["directive"],
+            data_path=run["container_data_path"],
+            is_approved=None,
+            code_count=ok_code_count,
+            plot_count=plot_count,
+        )
+        run["summary"] = fallback_summary
+        await asyncio.to_thread(update_run_summary, db_target, run_id, fallback_summary)
         await asyncio.to_thread(
             update_run_status,
             db_target,
@@ -1485,7 +1582,14 @@ async def run_execution_loop(run_id: str):
             failure_reason=f"error: {str(e)}",
         )
         try:
-            await broadcast_event({"type": "error", "message": str(e)})
+            await broadcast_event(
+                {
+                    "type": "error",
+                    "message": str(e),
+                    "summary": fallback_summary,
+                    "timestamp": run.get("timestamp"),
+                }
+            )
         except Exception:
             pass
     finally:
@@ -1860,6 +1964,7 @@ def _hydrate_non_active_run_state(
             "run_id": resolved_id,
             "name": run_name,
             "created_by": (run_record or {}).get("created_by") or memory.get("created_by"),
+            "timestamp": (run_record or {}).get("timestamp") or memory.get("timestamp"),
             "summary": run_summary,
             "phase": RunPhase.COMPLETED,
             "memory": memory,
@@ -1888,6 +1993,10 @@ def _hydrate_non_active_run_state(
 
         state_values.setdefault("user_directive", run_record["directive"])
         state_values.setdefault("data_path", run_record["data_path"])
+        if not state_values.get("generated_plots"):
+            fallback_plots = _load_fallback_plots_from_memory(resolved_id, {}, store)
+            if fallback_plots:
+                state_values["generated_plots"] = fallback_plots
 
         failure_reason = run_record.get("failure_reason")
         plan_rejected = (
@@ -1918,7 +2027,7 @@ def _hydrate_non_active_run_state(
             directive=run_record["directive"],
             data_path=run_record["data_path"],
             is_approved=run_record.get("is_approved"),
-            code_count=len(state_values.get("executed_code_blocks", [])),
+            code_count=len([b for b in state_values.get("executed_code_blocks", []) if not b.get("error")]),
             plot_count=len(state_values.get("generated_plots", [])),
             critic_feedback=state_values.get("critic_feedback", ""),
         )
@@ -1926,6 +2035,7 @@ def _hydrate_non_active_run_state(
             "run_id": resolved_id,
             "name": run_record.get("name"),
             "created_by": run_record.get("created_by"),
+            "timestamp": run_record.get("timestamp"),
             "summary": run_summary,
             "phase": "failed",
             "state": state_values,
@@ -1976,6 +2086,14 @@ async def get_run_state(run_id: str):
                     )
             except Exception:
                 pass
+        cb = active_run.get("callback_handler")
+        if cb is not None:
+            if len(cb.streamed_code_blocks) > len(result["state"].get("executed_code_blocks") or []):
+                result["state"]["executed_code_blocks"] = list(cb.streamed_code_blocks)
+            if len(cb.streamed_plots) > len(result["state"].get("generated_plots") or []):
+                result["state"]["generated_plots"] = _normalize_state_plots_for_api(
+                    resolved_id, list(cb.streamed_plots)
+                )
         return JSONResponse(content=result)
 
     # Validate run_id safety before touching store
