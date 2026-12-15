@@ -16,6 +16,7 @@ from src.web.storage import (
     parse_plot_artifact_ref,
     record_uploaded_plot,
 )
+import base64
 import json
 import logging
 import os
@@ -319,6 +320,44 @@ def planner_node(state: AgentState, config=None):
     }
 
 
+_ALLOWED_SWEPT_PLOT_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def _sweep_local_run_plots(thread_id: str, output_base_dir: str | None = None, max_images: int = 8) -> list[str]:
+    """Sweep confined `output/<thread_id>` image files as base64 fallback when inline capture is empty."""
+    if not isinstance(thread_id, str) or not thread_id.strip() or any(c in thread_id for c in ("/", "\\", "\x00")):
+        return []
+    if output_base_dir is None:
+        project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        output_base_dir = os.path.join(project_root, "output")
+    real_out_root = os.path.realpath(os.path.abspath(output_base_dir))
+    real_run_dir = os.path.realpath(os.path.abspath(os.path.join(real_out_root, thread_id.strip())))
+    try:
+        contained = os.path.commonpath([real_out_root, real_run_dir]) == real_out_root and real_run_dir != real_out_root
+    except ValueError:
+        contained = False
+    if not contained or not os.path.isdir(real_run_dir):
+        return []
+
+    swept: list[str] = []
+    for fname in sorted(os.listdir(real_run_dir)):
+        if len(swept) >= max_images:
+            break
+        if os.path.splitext(fname.lower())[1] not in _ALLOWED_SWEPT_PLOT_EXTS:
+            continue
+        fpath = os.path.join(real_run_dir, fname)
+        if os.path.islink(fpath) or not os.path.isfile(fpath):
+            continue
+        try:
+            with open(fpath, "rb") as f:
+                raw = f.read(20 * 1024 * 1024 + 1)
+            if len(raw) <= 20 * 1024 * 1024:
+                swept.append(base64.b64encode(raw).decode("ascii"))
+        except OSError:
+            continue
+    return swept
+
+
 def executor_node(state: AgentState, config=None):
     logger.info("Executor Node: Starting code generation and execution in Docker Sandbox...")
     thread_id = config["configurable"].get("thread_id") if config else None
@@ -350,6 +389,8 @@ def executor_node(state: AgentState, config=None):
     logs = []
     images = []
     last_exec_error = None
+    infra_errors = []
+    non_infra_calls = 0
 
     for m in result["messages"]:
         if m.type == "tool":
@@ -361,6 +402,10 @@ def executor_node(state: AgentState, config=None):
                 res = json.loads(m.content)
                 if not isinstance(res, dict):
                     continue
+                if res.get("infra_error"):
+                    infra_errors.append(str(res.get("logs") or "Sandbox infrastructure error"))
+                else:
+                    non_infra_calls += 1
                 if "logs" in res:
                     logs.append(res["logs"])
                 if "images" in res:
@@ -369,6 +414,12 @@ def executor_node(state: AgentState, config=None):
                     last_exec_error = res["error"]
             except Exception:
                 pass
+
+    if infra_errors and non_infra_calls == 0:
+        raise RuntimeError(f"Sandbox execution failed due to infrastructure error: {infra_errors[-1]}")
+
+    if not images and thread_id and not is_gcs_output_enabled():
+        images = _sweep_local_run_plots(thread_id)
 
     error_occurred = bool(last_exec_error) if last_exec_error is not None else False
 

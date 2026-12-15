@@ -38,6 +38,10 @@ export type ServerEvent =
       type: "completed";
       thread_id: string;
       summary?: string | null;
+      is_approved?: boolean | null;
+      data_path?: string;
+      directive?: string;
+      timestamp?: string;
       artifacts?: {
         report?: string;
         pipeline?: string;

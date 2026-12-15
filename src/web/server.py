@@ -1350,6 +1350,9 @@ async def run_execution_loop(run_id: str):
                 if not is_approved:
                     if not cb.saw_chain_events:
                         run["phase"] = RunPhase.EXECUTING
+                    await asyncio.to_thread(
+                        update_run_status, db_target, run_id, RunPhase.EXECUTING.value
+                    )
                     await broadcast_event(
                         {
                             "type": "status",
@@ -1436,6 +1439,7 @@ async def run_execution_loop(run_id: str):
             is_approved=result.get("is_approved"),
         )
 
+        run["summary"] = result.get("summary")
         if result.get("summary"):
             await asyncio.to_thread(update_run_summary, db_target, run_id, result["summary"])
 
@@ -1444,6 +1448,10 @@ async def run_execution_loop(run_id: str):
                 "type": "completed",
                 "thread_id": run_id,
                 "summary": result.get("summary"),
+                "is_approved": result.get("is_approved"),
+                "data_path": run.get("container_data_path"),
+                "directive": run.get("directive"),
+                "timestamp": run.get("timestamp"),
                 "artifacts": {
                     "report": "final_report.md" if result.get("report_path") else None,
                     "pipeline": "analysis_pipeline.py" if result.get("pipeline_path") else None,
@@ -1606,12 +1614,13 @@ async def create_run(
         }
 
         # Persist database index row before locking active_run or starting background work
+        run_iso_timestamp = datetime.now().isoformat()
         try:
             await asyncio.to_thread(
                 insert_run,
                 db_path=db_target,
                 run_id=thread_id,
-                timestamp=datetime.now().isoformat(),
+                timestamp=run_iso_timestamp,
                 directive=req.directive,
                 status=RunPhase.INGEST.value,
                 is_approved=None,
@@ -1635,6 +1644,7 @@ async def create_run(
             "run_id": thread_id,
             "name": clean_name,
             "created_by": created_by,
+            "timestamp": run_iso_timestamp,
             "directive": req.directive,
             "data_path": data_path,
             "dataset_rel_path": rel_data_subpath,
@@ -1717,6 +1727,60 @@ def _normalize_state_plots_for_api(resolved_id: str, raw_plots: Any) -> list[str
     return normalized
 
 
+def _load_fallback_plots_from_memory(
+    resolved_id: str,
+    memory: dict,
+    store: RunArtifactStore,
+) -> list[str]:
+    """Resolve plots listed in `run_memory.json` when checkpoint `generated_plots` is empty."""
+    import base64
+
+    plots: list[str] = []
+    artifacts = memory.get("artifacts", {})
+    plot_paths = artifacts.get("plots", [])
+    if isinstance(store, LocalArtifactStore):
+        run_dir = _resolve_safe_run_dir(resolved_id)
+        real_run_dir = os.path.realpath(os.path.abspath(run_dir))
+        real_output_dir = os.path.realpath(os.path.abspath(OUTPUT_DIR))
+        for p in plot_paths:
+            if not isinstance(p, str) or not p.strip() or os.path.isabs(p):
+                logger.warning("Skipping disallowed fallback plot path in %s: %r", resolved_id, p)
+                continue
+            norm_p = p.replace("\\", "/")
+            if norm_p.startswith("output/"):
+                candidate = os.path.join(real_output_dir, norm_p[len("output/"):])
+            else:
+                candidate = os.path.join(real_run_dir, norm_p)
+            full_p = os.path.realpath(os.path.abspath(candidate))
+            try:
+                in_run_dir = os.path.commonpath([real_run_dir, full_p]) == real_run_dir and full_p != real_run_dir
+            except ValueError:
+                in_run_dir = False
+            if not in_run_dir:
+                logger.warning("Blocked out-of-bounds fallback plot path in %s: %s", resolved_id, p)
+                continue
+            if os.path.isfile(full_p):
+                try:
+                    with open(full_p, "rb") as f_img:
+                        plots.append(base64.b64encode(f_img.read()).decode("utf-8"))
+                except Exception:
+                    pass
+    else:
+        expected_prefix = f"output/{resolved_id}/"
+        for p in plot_paths:
+            if not isinstance(p, str) or not p.strip() or "\\" in p or p.startswith("/"):
+                continue
+            norm_p = p.strip()
+            rel_fn = norm_p[len(expected_prefix):] if norm_p.startswith(expected_prefix) else norm_p
+            if "/" in rel_fn or ".." in rel_fn:
+                continue
+            if os.path.splitext(rel_fn.lower())[1] not in ALLOWED_PLOT_MEDIA_TYPES:
+                continue
+            if store.exists(resolved_id, rel_fn):
+                plots.append(_build_plot_api_url(resolved_id, rel_fn))
+    return plots
+
+
 def _hydrate_non_active_run_state(
     db_target: str,
     resolved_id: str,
@@ -1727,8 +1791,6 @@ def _hydrate_non_active_run_state(
 
     has_memory = store.exists(resolved_id, "run_memory.json")
     if has_memory:
-        import base64
-
         memory = json.loads(store.read_text(resolved_id, "run_memory.json"))
 
         state_values = {}
@@ -1750,50 +1812,13 @@ def _hydrate_non_active_run_state(
                 resolved_id, state_values.get("generated_plots")
             )
 
+        if state_values and not state_values.get("generated_plots"):
+            fallback_plots = _load_fallback_plots_from_memory(resolved_id, memory, store)
+            if fallback_plots:
+                state_values["generated_plots"] = fallback_plots
+
         if not state_values:
-            plots: list[str] = []
-            artifacts = memory.get("artifacts", {})
-            plot_paths = artifacts.get("plots", [])
-            if isinstance(store, LocalArtifactStore):
-                run_dir = _resolve_safe_run_dir(resolved_id)
-                real_run_dir = os.path.realpath(os.path.abspath(run_dir))
-                real_output_dir = os.path.realpath(os.path.abspath(OUTPUT_DIR))
-                for p in plot_paths:
-                    if not isinstance(p, str) or not p.strip() or os.path.isabs(p):
-                        logger.warning("Skipping disallowed fallback plot path in %s: %r", resolved_id, p)
-                        continue
-                    norm_p = p.replace("\\", "/")
-                    if norm_p.startswith("output/"):
-                        candidate = os.path.join(real_output_dir, norm_p[len("output/"):])
-                    else:
-                        candidate = os.path.join(real_run_dir, norm_p)
-                    full_p = os.path.realpath(os.path.abspath(candidate))
-                    try:
-                        in_run_dir = os.path.commonpath([real_run_dir, full_p]) == real_run_dir and full_p != real_run_dir
-                    except ValueError:
-                        in_run_dir = False
-                    if not in_run_dir:
-                        logger.warning("Blocked out-of-bounds fallback plot path in %s: %s", resolved_id, p)
-                        continue
-                    if os.path.isfile(full_p):
-                        try:
-                            with open(full_p, "rb") as f_img:
-                                plots.append(base64.b64encode(f_img.read()).decode("utf-8"))
-                        except Exception:
-                            pass
-            else:
-                expected_prefix = f"output/{resolved_id}/"
-                for p in plot_paths:
-                    if not isinstance(p, str) or not p.strip() or "\\" in p or p.startswith("/"):
-                        continue
-                    norm_p = p.strip()
-                    rel_fn = norm_p[len(expected_prefix):] if norm_p.startswith(expected_prefix) else norm_p
-                    if "/" in rel_fn or ".." in rel_fn:
-                        continue
-                    if os.path.splitext(rel_fn.lower())[1] not in ALLOWED_PLOT_MEDIA_TYPES:
-                        continue
-                    if store.exists(resolved_id, rel_fn):
-                        plots.append(_build_plot_api_url(resolved_id, rel_fn))
+            plots = _load_fallback_plots_from_memory(resolved_id, memory, store)
 
             code_blocks = []
             if store.exists(resolved_id, "analysis_pipeline.py"):
@@ -1926,19 +1951,25 @@ async def get_run_state(run_id: str):
             "run_id": resolved_id,
             "name": active_run.get("name"),
             "created_by": active_run.get("created_by"),
-            "summary": None,
+            "timestamp": active_run.get("timestamp"),
+            "summary": active_run.get("summary"),
             "phase": active_run["phase"],
+            "state": {
+                "user_directive": active_run.get("directive", ""),
+                "data_path": active_run.get("container_data_path", ""),
+            },
         }
         if active_run["graph_app"] and active_run["graph_config"]:
             try:
                 state = await asyncio.to_thread(
                     active_run["graph_app"].get_state, active_run["graph_config"]
                 )
-                result["state"] = {
-                    k: v
-                    for k, v in state.values.items()
-                    if k not in ("reference_run",)  # Skip large fields
-                }
+                if state and state.values:
+                    result["state"] = {
+                        k: v
+                        for k, v in state.values.items()
+                        if k not in ("reference_run",)  # Skip large fields
+                    }
                 if "generated_plots" in result["state"]:
                     result["state"]["generated_plots"] = _normalize_state_plots_for_api(
                         resolved_id, result["state"].get("generated_plots")

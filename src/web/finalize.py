@@ -6,6 +6,7 @@ so both the CLI entry point and the web server can generate the same
 output artifacts (final report, pipeline script, plots, run memory).
 """
 
+import hashlib
 import os
 import re
 import json
@@ -243,6 +244,7 @@ def finalize_run(
     generated_plots = state_data.get("generated_plots", [])
     plot_files: list[str] = []
     seen_plot_files: set[str] = set()
+    seen_hashes: set[str] = set()
     for idx, img_item in enumerate(generated_plots):
         try:
             ref_filename = parse_plot_artifact_ref(img_item)
@@ -257,6 +259,12 @@ def finalize_run(
                 if ref_filename not in seen_plot_files:
                     plot_files.append(ref_filename)
                     seen_plot_files.add(ref_filename)
+                    try:
+                        seen_hashes.add(
+                            hashlib.sha256(store.read_bytes(thread_id, ref_filename)).hexdigest()
+                        )
+                    except Exception:
+                        pass
                 continue
 
             img_data = decode_base64_image(str(img_item))
@@ -270,9 +278,32 @@ def finalize_run(
             )
             plot_files.append(candidate)
             seen_plot_files.add(candidate)
+            seen_hashes.add(hashlib.sha256(img_data).hexdigest())
             logger.info("Saved generated plot: %s", saved_ref)
         except Exception as e:
             logger.error("Failed to save plot %d: %s", idx, e)
+
+    # Sweep extra image artifacts saved directly to output dir / GCS run prefix (e.g. fig.savefig)
+    allowed_plot_exts = {".png", ".jpg", ".jpeg", ".webp"}
+    try:
+        stored_files = store.list_files(thread_id)
+    except Exception as e:
+        logger.debug("Skipping stored plot sweep for %s: %s", thread_id, e)
+        stored_files = []
+    for rel_name in stored_files:
+        if "/" in rel_name or rel_name in seen_plot_files:
+            continue
+        if os.path.splitext(rel_name.lower())[1] not in allowed_plot_exts:
+            continue
+        try:
+            digest = hashlib.sha256(store.read_bytes(thread_id, rel_name)).hexdigest()
+            if digest not in seen_hashes:
+                seen_hashes.add(digest)
+                seen_plot_files.add(rel_name)
+                plot_files.append(rel_name)
+                logger.info("Included stored plot artifact for %s: %s", thread_id, rel_name)
+        except Exception as e:
+            logger.warning("Could not read swept plot artifact %s for %s: %s", rel_name, thread_id, e)
 
     # --- Compile successful code blocks into analysis_pipeline.py ---
     executed_code_blocks = state_data.get("executed_code_blocks", [])

@@ -391,7 +391,11 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
         : null
     );
     setRunTimestamp(
-      typeof memoryObj?.timestamp === "string" ? memoryObj.timestamp : null
+      typeof runState.timestamp === "string"
+        ? runState.timestamp
+        : typeof memoryObj?.timestamp === "string"
+          ? memoryObj.timestamp
+          : null
     );
     const { messages: hydrated, wasPlanRejected } = buildHydratedMessages(runState);
     setPlanRejected(wasPlanRejected);
@@ -523,13 +527,22 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
           });
           break;
 
-        case "completed":
+        case "completed": {
           terminalPhaseRef.current = true;
           clearReconnectTimer();
           setPhase("completed");
           setIsRunning(false);
-          if (event.summary) {
-            setRunSummary(event.summary);
+          if (event.summary !== undefined) {
+            setRunSummary(event.summary ?? null);
+          }
+          if (typeof event.is_approved === "boolean") {
+            setRunApproved(event.is_approved);
+          }
+          if (event.data_path) {
+            setRunDataPath(event.data_path);
+          }
+          if (event.timestamp) {
+            setRunTimestamp(event.timestamp);
           }
           addOrUpdateMessage({
             id,
@@ -542,7 +555,18 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
             },
             timestamp: now,
           });
+          const completedRunId = activeRunIdRef.current || event.thread_id;
+          if (completedRunId) {
+            void getRunState(completedRunId)
+              .then((latest) => {
+                if (activeRunIdRef.current === completedRunId) {
+                  applyHydratedState(latest);
+                }
+              })
+              .catch(() => {});
+          }
           break;
+        }
 
         case "rejected":
           terminalPhaseRef.current = true;
@@ -594,7 +618,7 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
           break;
       }
     },
-    [addOrUpdateMessage, clearReconnectTimer, rehydrateTerminalOrError]
+    [addOrUpdateMessage, applyHydratedState, clearReconnectTimer, rehydrateTerminalOrError]
   );
 
   // --- Attach WebSocket stream with bounded auto-reconnect ---

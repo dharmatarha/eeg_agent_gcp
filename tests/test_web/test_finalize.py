@@ -443,3 +443,25 @@ class TestFinalizeRun:
         mem = json.loads(objects[f"output/{run_id}/run_memory.json"].decode("utf-8"))
         assert mem["created_by"] == "alice@lab.org"
         assert mem["artifacts"]["plots"] == [f"output/{run_id}/plot_1.png"]
+
+    def test_sweeps_stored_plots_when_generated_plots_empty(self, mock_app_and_state, tmp_path):
+        """Sweeps PNG plots written directly to output dir/store when generated_plots is empty."""
+        app, state = mock_app_and_state
+        state["generated_plots"] = []
+        run_id = "test_run_sweep_015"
+        run_out = tmp_path / run_id
+        run_out.mkdir()
+        (run_out / "sub-001_psd.png").write_bytes(b"\x89PNGpsd")
+
+        result = finalize_run(
+            app,
+            {"configurable": {"thread_id": run_id}},
+            run_id,
+            "Sweep test",
+            output_base_dir=str(tmp_path),
+        )
+        with open(result["memory_path"], "r", encoding="utf-8") as f:
+            mem = json.load(f)
+
+        assert result["plot_files"] == ["sub-001_psd.png"]
+        assert mem["artifacts"]["plots"] == [f"output/{run_id}/sub-001_psd.png"]
