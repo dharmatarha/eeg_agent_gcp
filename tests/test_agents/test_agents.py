@@ -192,3 +192,29 @@ def test_critic_resolves_plot_artifact_refs(mock_get_llm, mock_get_store):
     human_content = mock_llm.invoke.call_args[0][0][1].content
     expected_url = "data:image/png;base64," + base64.b64encode(fake_bytes).decode("ascii")
     assert {"type": "image_url", "image_url": {"url": expected_url}} in human_content
+
+
+@patch("src.agents.critic.get_llm")
+def test_critic_truncates_oversized_logs_and_code(mock_get_llm):
+    mock_llm = MagicMock()
+    mock_llm.invoke.return_value = MagicMock(content="APPROVE\nOK")
+    mock_get_llm.return_value = mock_llm
+
+    from src.agents.critic import get_critic_agent, MAX_CRITIC_CODE_CHARS, MAX_CRITIC_LOGS_CHARS
+
+    critic = get_critic_agent()
+    huge_code = "FIRST_CODE\n" + ("x = 1\n" * 10000) + "\nLAST_CODE"
+    huge_logs = "FIRST_LOG\n" + ("L" * 40000) + "\nLAST_LOG"
+    verdict = critic({
+        "execution_logs": [huge_logs],
+        "executed_code_blocks": [{"code": huge_code, "logs": "ok", "error": False}],
+        "generated_plots": [],
+    })
+    assert verdict.startswith("APPROVE")
+    human_msg = mock_llm.invoke.call_args.args[0][1]
+    text = human_msg.content[0]["text"]
+    assert "FIRST_CODE" in text and "LAST_CODE" in text
+    assert "FIRST_LOG" in text and "LAST_LOG" in text
+    assert "truncated" in text
+    assert len(text) <= MAX_CRITIC_CODE_CHARS + MAX_CRITIC_LOGS_CHARS + 2000
+

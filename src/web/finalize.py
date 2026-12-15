@@ -28,6 +28,36 @@ from src.web.storage import (
 logger = logging.getLogger("eeg_agent.finalize")
 
 AUDIT_APPENDIX_MARKER = "<!-- AUDIT_APPENDIX_START -->"
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
+MAX_REPORT_LOG_CHARS = 20000
+
+
+def _sanitize_docstring_text(text: str) -> str:
+    """Escape backslashes and triple quotes so generated Python docstrings remain valid without warnings."""
+    return str(text or "").replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
+
+
+def _format_fenced_block(content: str, lang: str = "") -> str:
+    """Wrap `content` in a Markdown code fence longer than any backtick run inside `content`."""
+    runs = re.findall(r"`+", content or "")
+    fence_len = max([3, *(len(r) + 1 for r in runs)])
+    fence = "`" * fence_len
+    return f"{fence}{lang}\n{content}\n{fence}\n"
+
+
+def _clean_report_logs(logs: str, max_chars: int = MAX_REPORT_LOG_CHARS) -> str:
+    """Strip ANSI escape codes and bound verbose block logs written into final_report.md."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", logs or "").strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    head_chars = max_chars // 2
+    tail_chars = max(0, max_chars - head_chars)
+    omitted = len(cleaned) - head_chars - tail_chars
+    return (
+        f"{cleaned[:head_chars]}\n"
+        f"... [truncated {omitted} chars from report log] ...\n"
+        f"{cleaned[-tail_chars:]}"
+    )
 
 
 def _clean_html_details(md: str) -> str:
@@ -328,8 +358,8 @@ def finalize_run(
         pipeline_parts = [
             "#!/usr/bin/env python\n",
             '"""\nGenerated EEG Analysis Pipeline\n',
-            f"Session Thread ID: {thread_id}\n",
-            f"User Directive: {directive}\n",
+            f"Session Thread ID: {_sanitize_docstring_text(thread_id)}\n",
+            f"User Directive: {_sanitize_docstring_text(directive)}\n",
         ]
         if state_data.get("retry_count", 0) > 0:
             pipeline_parts.append(
@@ -387,9 +417,8 @@ def finalize_run(
     report_parts.append("### 1. User Directive & Raw Metadata\n")
     report_parts.append(f"**Directive:** {directive}\n\n")
     report_parts.append("#### Extracted Metadata:\n")
-    report_parts.append("```json\n")
-    report_parts.append(state_data.get("raw_metadata", "{}"))
-    report_parts.append("\n```\n\n")
+    report_parts.append(_format_fenced_block(state_data.get("raw_metadata", "{}"), "json"))
+    report_parts.append("\n")
 
     report_parts.append("### 2. Analysis Plan Executed\n")
     report_parts.append(state_data.get("analysis_plan", "No plan generated."))
@@ -425,13 +454,11 @@ def finalize_run(
             iteration = block.get("iteration")
             iter_suffix = f" [Iteration {iteration}]" if iteration else ""
             report_parts.append(f"#### Block {idx + 1}{iter_suffix} ({status_str})\n")
-            report_parts.append("```python\n")
-            report_parts.append(block.get("code", ""))
-            report_parts.append("\n```\n")
+            report_parts.append(_format_fenced_block(block.get("code", ""), "python"))
             report_parts.append("##### Output logs:\n")
-            report_parts.append("```\n")
-            report_parts.append(block.get("logs", "").strip() or "No output.")
-            report_parts.append("\n```\n\n")
+            cleaned_logs = _clean_report_logs(block.get("logs", "")) or "No output."
+            report_parts.append(_format_fenced_block(cleaned_logs))
+            report_parts.append("\n")
 
     report_path = store.write_text(thread_id, "final_report.md", "".join(report_parts))
     logger.info("Report saved to %s", report_path)

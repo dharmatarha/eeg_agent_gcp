@@ -1,4 +1,6 @@
 import json
+import ipaddress
+import urllib.parse
 import urllib.request
 import urllib.error
 import websocket
@@ -87,6 +89,38 @@ def set_runtime_gateway_host(host: str | None, port: int = 8888) -> None:
             kernel_id = None
 
 
+def _should_bypass_proxy(url: str) -> bool:
+    """Bypass host HTTP(S)_PROXY env vars when talking to local/internal sandbox gateways."""
+    if config.is_testing:
+        return False
+    if not any(
+        os.environ.get(k)
+        for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
+    ):
+        return False
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    if host in {"localhost", "sandbox"} or host.endswith(".local") or host.endswith(".internal"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or ip.is_private or ip.is_link_local
+    except ValueError:
+        return False
+
+
+def _urlopen_gateway(req: urllib.request.Request, timeout: float):
+    """Open gateway HTTP requests while bypassing system proxies for local sandbox hosts."""
+    if _should_bypass_proxy(req.full_url):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return opener.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
 def _get_gateway_url() -> str:
     with _KERNEL_LOCK:
         if _runtime_gateway_url:
@@ -173,7 +207,7 @@ def interrupt_kernel(kid: str | None = None) -> bool:
             headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=http_timeout):
+        with _urlopen_gateway(req, timeout=http_timeout):
             logger.info("Sent interrupt to Jupyter kernel: %s", target_kid)
             return True
     except Exception as e:
@@ -198,7 +232,7 @@ def delete_kernel(kid: str | None = None) -> bool:
             headers=headers,
             method="DELETE",
         )
-        with urllib.request.urlopen(req, timeout=http_timeout):
+        with _urlopen_gateway(req, timeout=http_timeout):
             logger.info("Deleted Jupyter kernel: %s", target_kid)
         return True
     except Exception as e:
@@ -227,7 +261,7 @@ def reset_run_kernel() -> None:
         http_timeout = _get_http_timeout()
         headers = {"Authorization": f"token {token}"} if token else {}
         req = urllib.request.Request(f"{gateway_url}/api/kernels", headers=headers)
-        with urllib.request.urlopen(req, timeout=http_timeout) as response:
+        with _urlopen_gateway(req, timeout=http_timeout) as response:
             kernels = json.loads(response.read().decode())
         if isinstance(kernels, list):
             for entry in kernels:
@@ -251,7 +285,7 @@ def get_or_create_kernel():
             logger.debug("Verifying cached Jupyter kernel %s at %s...", kernel_id, gateway_url)
             try:
                 req = urllib.request.Request(f"{gateway_url}/api/kernels/{kernel_id}", headers=headers)
-                with urllib.request.urlopen(req, timeout=http_timeout) as response:
+                with _urlopen_gateway(req, timeout=http_timeout) as response:
                     json.loads(response.read().decode())
                     logger.info("Reusing existing Jupyter kernel: %s", kernel_id)
                     return kernel_id
@@ -263,7 +297,7 @@ def get_or_create_kernel():
         # 2. Try to list existing kernels (e.g., across backend restarts)
         try:
             req = urllib.request.Request(f"{gateway_url}/api/kernels", headers=headers)
-            with urllib.request.urlopen(req, timeout=http_timeout) as response:
+            with _urlopen_gateway(req, timeout=http_timeout) as response:
                 kernels = json.loads(response.read().decode())
                 if kernels:
                     kernel_id = kernels[0]['id']
@@ -276,7 +310,7 @@ def get_or_create_kernel():
         # 3. Create new kernel if none exist
         req = urllib.request.Request(f"{gateway_url}/api/kernels", headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=http_timeout) as response:
+            with _urlopen_gateway(req, timeout=http_timeout) as response:
                 kernel_info = json.loads(response.read().decode())
                 kernel_id = kernel_info['id']
                 logger.info("Successfully created new Jupyter kernel: %s", kernel_id)
@@ -319,7 +353,8 @@ def stateful_jupyter_exec(code_string: str) -> tuple[str, dict]:
     logger.debug("Connecting to WebSocket gateway at %s...", ws_gateway_url)
     try:
         # Set socket connection timeout to 60 seconds
-        ws = websocket.create_connection(ws_url, timeout=60)
+        ws_kwargs = {"http_no_proxy": ["*"]} if _should_bypass_proxy(ws_url) else {}
+        ws = websocket.create_connection(ws_url, timeout=60, **ws_kwargs)
     except Exception as e:
         logger.error("WebSocket connection failed: %s", e)
         _reset_cached_kernel()
