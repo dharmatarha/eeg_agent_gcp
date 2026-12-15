@@ -451,3 +451,37 @@ def test_get_cached_sandbox_runtime_info_never_spawns_kernel(mock_exec):
     mock_exec.invoke.assert_not_called()
 
 
+def test_runtime_gateway_host_and_private_ip_fallback(monkeypatch):
+    monkeypatch.delenv("GATEWAY_URL", raising=False)
+    monkeypatch.delenv("WS_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("SANDBOX_VM_PRIVATE_IP", raising=False)
+    monkeypatch.delenv("SANDBOX_JUPYTER_PORT", raising=False)
+    jupyter_exec_mod.set_runtime_gateway_host(None)
+
+    assert jupyter_exec_mod._get_gateway_url() == "http://localhost:8888"
+    assert jupyter_exec_mod._get_ws_gateway_url() == "ws://localhost:8888"
+
+    monkeypatch.setenv("SANDBOX_VM_PRIVATE_IP", "10.10.2.5")
+    monkeypatch.setenv("SANDBOX_JUPYTER_PORT", "18888")
+    assert jupyter_exec_mod._get_gateway_url() == "http://10.10.2.5:18888"
+    assert jupyter_exec_mod._get_ws_gateway_url() == "ws://10.10.2.5:18888"
+
+    # Explicit GATEWAY_URL overrides SANDBOX_VM_PRIVATE_IP
+    monkeypatch.setenv("GATEWAY_URL", "http://127.0.0.1:9999/")
+    monkeypatch.setenv("WS_GATEWAY_URL", "ws://127.0.0.1:9999/")
+    assert jupyter_exec_mod._get_gateway_url() == "http://127.0.0.1:9999"
+    assert jupyter_exec_mod._get_ws_gateway_url() == "ws://127.0.0.1:9999"
+
+    # Runtime override takes precedence and clears cached kernel when changing hosts
+    jupyter_exec_mod.kernel_id = "old-kernel"
+    jupyter_exec_mod.set_runtime_gateway_host("10.10.2.9", port=8888)
+    assert jupyter_exec_mod.kernel_id is None
+    assert jupyter_exec_mod._get_gateway_url() == "http://10.10.2.9:8888"
+    assert jupyter_exec_mod._get_ws_gateway_url() == "ws://10.10.2.9:8888"
+
+    jupyter_exec_mod.kernel_id = "vm-kernel"
+    jupyter_exec_mod.set_runtime_gateway_host(None)
+    assert jupyter_exec_mod.kernel_id is None
+    assert jupyter_exec_mod._get_gateway_url() == "http://127.0.0.1:9999"
+
+

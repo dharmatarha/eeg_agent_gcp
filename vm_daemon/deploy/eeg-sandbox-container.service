@@ -1,0 +1,24 @@
+[Unit]
+Description=EEG-ADK Non-Root Jupyter Sandbox Container (:8888)
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+EnvironmentFile=/run/eeg-sandbox/env
+ExecStartPre=-/usr/bin/docker rm -f eeg-sandbox
+ExecStart=/usr/bin/docker run --rm --name eeg-sandbox \
+  --user 1000:1000 \
+  -p 8888:8888 \
+  -e KG_AUTH_TOKEN=${KG_AUTH_TOKEN} \
+  -e MPLBACKEND=Agg \
+  -e MNE_DATA=/opt/mne_data \
+  -v /scratch/data:/mnt/data:ro \
+  -v /scratch/output:/output:rw \
+  ${SANDBOX_IMAGE_URI}
+ExecStop=/usr/bin/docker stop -t 10 eeg-sandbox
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

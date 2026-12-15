@@ -19,29 +19,91 @@ WS_GATEWAY_URL = config.get_val("sandbox.ws_gateway_url", "WS_GATEWAY_URL")
 TOKEN = config.get_val("sandbox.jupyter_token", "JUPYTER_TOKEN")
 
 
+kernel_id = None
+_sandbox_env_cache: dict[str, dict] = {}
+_KERNEL_LOCK = threading.RLock()
+_runtime_gateway_url: str | None = None
+_runtime_ws_gateway_url: str | None = None
+
+
+def _resolve_jupyter_port(port: int | None = None) -> int:
+    if port is not None:
+        return int(port)
+    raw_port = os.environ.get("SANDBOX_JUPYTER_PORT", "").strip()
+    if raw_port:
+        try:
+            parsed = int(raw_port)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return 8888
+
+
+def set_runtime_gateway_host(host: str | None, port: int = 8888) -> None:
+    """Dynamically point Jupyter execution at a specific host (e.g. cloud VM IP) or clear override."""
+    global _runtime_gateway_url, _runtime_ws_gateway_url, kernel_id
+    with _KERNEL_LOCK:
+        if isinstance(host, str) and host.strip():
+            clean_host = host.strip()
+            resolved_port = _resolve_jupyter_port(port)
+            next_http = f"http://{clean_host}:{resolved_port}"
+            next_ws = f"ws://{clean_host}:{resolved_port}"
+            changed = (_runtime_gateway_url != next_http) or (_runtime_ws_gateway_url != next_ws)
+            _runtime_gateway_url = next_http
+            _runtime_ws_gateway_url = next_ws
+            if changed:
+                if kernel_id:
+                    _sandbox_env_cache.pop(kernel_id, None)
+                kernel_id = None
+        else:
+            _runtime_gateway_url = None
+            _runtime_ws_gateway_url = None
+            if kernel_id:
+                _sandbox_env_cache.pop(kernel_id, None)
+            kernel_id = None
+
+
 def _get_gateway_url() -> str:
-    val = config.get_val("sandbox.gateway_url", "GATEWAY_URL")
+    with _KERNEL_LOCK:
+        if _runtime_gateway_url:
+            return _runtime_gateway_url
+    env_gateway = os.environ.get("GATEWAY_URL", "").strip()
+    if env_gateway:
+        return env_gateway.rstrip("/")
+    vm_ip = os.environ.get("SANDBOX_VM_PRIVATE_IP", "").strip()
+    if vm_ip:
+        return f"http://{vm_ip}:{_resolve_jupyter_port()}"
+    val = config.get_val("sandbox.gateway_url")
     if not isinstance(val, str) or not val.strip():
         return "http://localhost:8888"
     return val.strip().rstrip("/")
 
 
 def _get_ws_gateway_url() -> str:
-    val = config.get_val("sandbox.ws_gateway_url", "WS_GATEWAY_URL")
+    with _KERNEL_LOCK:
+        if _runtime_ws_gateway_url:
+            return _runtime_ws_gateway_url
+    env_ws = os.environ.get("WS_GATEWAY_URL", "").strip()
+    if env_ws:
+        return env_ws.rstrip("/")
+    vm_ip = os.environ.get("SANDBOX_VM_PRIVATE_IP", "").strip()
+    if vm_ip:
+        return f"ws://{vm_ip}:{_resolve_jupyter_port()}"
+    val = config.get_val("sandbox.ws_gateway_url")
     if not isinstance(val, str) or not val.strip():
         return "ws://localhost:8888"
     return val.strip().rstrip("/")
 
 
 def _get_jupyter_token() -> str:
-    val = config.get_val("sandbox.jupyter_token", "JUPYTER_TOKEN")
-    if isinstance(val, str) and val.strip():
-        env_jup = os.environ.get("JUPYTER_TOKEN", "").strip()
-        if env_jup:
-            return env_jup
+    env_jup = os.environ.get("JUPYTER_TOKEN", "").strip()
+    if env_jup:
+        return env_jup
     env_kg = os.environ.get("KG_AUTH_TOKEN", "").strip()
     if env_kg:
         return env_kg
+    val = config.get_val("sandbox.jupyter_token")
     return val.strip() if isinstance(val, str) else ""
 
 
@@ -53,11 +115,6 @@ def _get_http_timeout() -> float:
         return float(raw)
     except (TypeError, ValueError):
         return 30.0
-
-
-kernel_id = None
-_sandbox_env_cache: dict[str, dict] = {}
-_KERNEL_LOCK = threading.RLock()
 
 
 def _reset_cached_kernel() -> None:

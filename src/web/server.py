@@ -34,6 +34,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from src.graph.workflow import build_workflow, close_default_checkpointer
+from src.tools.jupyter_exec import set_runtime_gateway_host
 from src.tools.metadata_extractor import metadata_extractor
 from src.utils.logging_config import setup_logging
 from src.utils.path_resolver import scan_non_bids_directory, to_container_data_path
@@ -68,6 +69,7 @@ from src.web.gcs_data import (
     get_gcs_data_prefix,
     list_gcs_data_tree,
 )
+from src.web.vm_controller import VmCancelledError, get_vm_controller
 from src.web.db import (
     init_db,
     insert_run,
@@ -383,6 +385,15 @@ def _get_db_target() -> str:
 def _get_artifact_store() -> RunArtifactStore:
     """Return the active run artifact store (GCS when `GCS_OUTPUT_BUCKET` is set, else local disk)."""
     return get_artifact_store(OUTPUT_DIR)
+
+
+def _get_vm_controller():
+    """Return the Compute Engine VM controller when configured (skipped in tests unless patched)."""
+    from src import config as app_config
+
+    if app_config.is_testing:
+        return None
+    return get_vm_controller()
 
 
 def _get_data_dir() -> str:
@@ -949,12 +960,28 @@ async def run_execution_loop(run_id: str):
         return
 
     entered_phase_3 = False
+    kernel_cleaned = False
+    staged_out = False
+    vm_controller = None
+    staged_vm_ip: Optional[str] = None
+    lease_task: Optional[asyncio.Task] = None
     db_target = _get_db_target()
 
     async def broadcast_event(event: dict):
         if not active_run or active_run["run_id"] != run_id:
             return
         await _broadcast_to_run(run, event)
+
+    async def _lease_heartbeat_loop(controller, vm_ip: str) -> None:
+        interval = max(5.0, float(getattr(controller.config, "lease_interval_seconds", 60.0)))
+        while True:
+            await asyncio.sleep(interval)
+            if not active_run or active_run["run_id"] != run_id:
+                break
+            try:
+                await asyncio.to_thread(controller.send_lease, vm_ip, run_id)
+            except Exception as lease_exc:
+                logger.warning("Lease heartbeat for run %s failed: %s", run_id, lease_exc)
 
     try:
         # --- Phase 0: Metadata Ingestion ---
@@ -1038,6 +1065,7 @@ async def run_execution_loop(run_id: str):
             await broadcast_event({"type": "plan_ready", "plan": plan_text})
 
             # --- Phase 2: HITL — wait for user decision ---
+            run["hitl_event"].clear()
             run["phase"] = RunPhase.AWAITING_HITL
             await asyncio.to_thread(
                 update_run_status, db_target, run_id, RunPhase.AWAITING_HITL.value
@@ -1045,7 +1073,6 @@ async def run_execution_loop(run_id: str):
             await broadcast_event({"type": "hitl_required", "plan": plan_text})
 
             # Wait for the HITL event to be set (triggered from WS client or REST call)
-            run["hitl_event"].clear()
             await run["hitl_event"].wait()
 
             # Check if cancelled while waiting
@@ -1094,6 +1121,7 @@ async def run_execution_loop(run_id: str):
             # If user provided feedback, loop back to the Planner agent
             feedback = (hitl_decision.get("feedback") or "").strip()
             if feedback:
+                run["hitl_decision"] = None
                 logger.info("User requested changes on plan. Routing back to planner node.")
                 await asyncio.to_thread(
                     graph_app.update_state,
@@ -1129,8 +1157,82 @@ async def run_execution_loop(run_id: str):
                 )
                 break
 
+        # Wake on-demand Compute Engine sandbox VM & stage dataset ONLY after HITL approval
+        vm_controller = _get_vm_controller()
+        if vm_controller is not None:
+            def _emit_vm_status(msg: str) -> None:
+                if loop.is_running():
+                    asyncio.run_coroutine_threadsafe(
+                        broadcast_event({"type": "status", "phase": "executor", "message": msg}),
+                        loop,
+                    )
+
+            await broadcast_event(
+                {
+                    "type": "status",
+                    "phase": "executor",
+                    "message": "Waking private sandbox compute VM...",
+                }
+            )
+            vm_ip = await asyncio.to_thread(
+                vm_controller.ensure_vm_running,
+                cancel_event=run.get("cancel_event"),
+                on_status=_emit_vm_status,
+            )
+            if not active_run or active_run["run_id"] != run_id or run.get("cancelled"):
+                return
+
+            await broadcast_event(
+                {
+                    "type": "status",
+                    "phase": "executor",
+                    "message": "Waiting for sandbox daemon and Jupyter kernel gateway...",
+                }
+            )
+            await asyncio.to_thread(
+                vm_controller.wait_for_daemon_healthy,
+                vm_ip,
+                cancel_event=run.get("cancel_event"),
+                on_status=_emit_vm_status,
+            )
+            if not active_run or active_run["run_id"] != run_id or run.get("cancelled"):
+                return
+
+            set_runtime_gateway_host(vm_ip, port=vm_controller.config.jupyter_port)
+            lease_task = asyncio.create_task(_lease_heartbeat_loop(vm_controller, vm_ip))
+
+            await broadcast_event(
+                {
+                    "type": "status",
+                    "phase": "executor",
+                    "message": "Staging dataset onto sandbox scratch disk...",
+                }
+            )
+            gcs_data_bucket = get_gcs_data_bucket() or os.environ.get("GCS_OUTPUT_BUCKET", "").strip()
+            stage_in_res = await asyncio.to_thread(
+                vm_controller.stage_in,
+                vm_ip,
+                run_id,
+                run.get("dataset_rel_path", ""),
+                gcs_data_bucket,
+                get_gcs_data_prefix(),
+            )
+            staged_vm_ip = vm_ip
+            staged_container_path = (stage_in_res or {}).get("container_data_path")
+            if (
+                isinstance(staged_container_path, str)
+                and staged_container_path
+                and staged_container_path != run.get("container_data_path")
+            ):
+                run["container_data_path"] = staged_container_path
+                await asyncio.to_thread(
+                    graph_app.update_state,
+                    {"configurable": {"thread_id": run_id}},
+                    {"data_path": staged_container_path},
+                )
+
         # Ensure the per-run sandbox output directory exists (in local mode) and kernel is fresh before Phase 3 execution
-        if isinstance(artifact_store, LocalArtifactStore):
+        if isinstance(artifact_store, LocalArtifactStore) and vm_controller is None:
             os.makedirs(os.path.join(OUTPUT_DIR, run_id), exist_ok=True)
         await asyncio.to_thread(_prepare_run_kernel)
         entered_phase_3 = True
@@ -1282,6 +1384,28 @@ async def run_execution_loop(run_id: str):
                     return
 
         # --- Phase 4: Finalize ---
+        if vm_controller is not None and staged_vm_ip is not None:
+            await asyncio.to_thread(_cleanup_sandbox_kernel, False)
+            kernel_cleaned = True
+            await broadcast_event(
+                {
+                    "type": "status",
+                    "phase": "completed",
+                    "message": "Staging sandbox outputs back to Cloud Storage...",
+                }
+            )
+            await asyncio.to_thread(
+                vm_controller.stage_out,
+                staged_vm_ip,
+                run_id,
+                os.environ.get("GCS_OUTPUT_BUCKET", "").strip() or None,
+                "output",
+                True,
+                True,
+                True,
+            )
+            staged_out = True
+
         run["phase"] = RunPhase.COMPLETED
         await asyncio.to_thread(update_run_status, db_target, run_id, RunPhase.COMPLETED.value)
         await broadcast_event(
@@ -1330,7 +1454,7 @@ async def run_execution_loop(run_id: str):
 
         logger.info("Run %s completed successfully.", run_id)
 
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, VmCancelledError):
         logger.warning("Run %s background task was cancelled.", run_id)
         await asyncio.to_thread(
             update_run_status, db_target, run_id, RunPhase.FAILED.value, failure_reason="cancelled"
@@ -1358,11 +1482,35 @@ async def run_execution_loop(run_id: str):
             pass
     finally:
         clear_uploaded_plot_cache(run_id)
-        if entered_phase_3:
+        if entered_phase_3 and not kernel_cleaned:
             try:
                 await asyncio.to_thread(_cleanup_sandbox_kernel, bool(run.get("cancelled")))
             except Exception:
                 pass
+        if vm_controller is not None and staged_vm_ip is not None and not staged_out:
+            try:
+                await asyncio.to_thread(
+                    vm_controller.stage_out,
+                    staged_vm_ip,
+                    run_id,
+                    None,
+                    "output",
+                    False,
+                    True,
+                    True,
+                )
+            except Exception:
+                pass
+        if lease_task is not None:
+            lease_task.cancel()
+            try:
+                await lease_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+        if vm_controller is not None:
+            set_runtime_gateway_host(None)
         try:
             await _close_run_websockets(run, code=1000)
         except Exception:
@@ -1480,12 +1628,16 @@ async def create_run(
             raise
 
         # Register the active run under INGEST phase and spawn background task
+        rel_data_subpath = os.path.relpath(data_path, os.path.realpath(_get_data_dir())).replace("\\", "/")
+        if rel_data_subpath == ".":
+            rel_data_subpath = req.data_path.strip().lstrip("/")
         active_run = {
             "run_id": thread_id,
             "name": clean_name,
             "created_by": created_by,
             "directive": req.directive,
             "data_path": data_path,
+            "dataset_rel_path": rel_data_subpath,
             "container_data_path": container_data_path,
             "is_bids": is_bids,
             "initial_state": initial_state,

@@ -82,8 +82,8 @@ Key GCP-native modules planned for implementation in this repository:
 - [x] Cloud SQL PostgreSQL persistence adapter (`DATABASE_URL` + `created_by` IAP attribution + `langgraph-checkpoint-postgres`, plus `RunArtifactStore` interface in `src/web/storage.py`)
 - [x] `GCS_OUTPUT_BUCKET` full finalization & streaming `plot_*.png` adapter (`src/web/finalize.py`, `src/web/server.py`, `src/graph/workflow.py`, `src/agents/critic.py`, `src/tools/reference_run_reader.py`)
 - [x] Direct GCS List Objects `/api/data/browse` + `POST /api/data/upload-urls` (V4 Signed URL / Resumable / BIDS batch uploads + UI in `src/web/gcs_data.py` & `ui/`)
-- [ ] Compute Engine VM lifecycle orchestrator (`STOPPING` wait, `instances.start`, `:8890` health/stage-in/lease/stage-out)
-- [ ] VM Host Control Daemon (`:8890` systemd service + Zip-Slip archive guard + lease-aware `poweroff` watchdog)
+- [x] Compute Engine VM lifecycle orchestrator (`STOPPING` wait, `instances.start`, `:8890` health/stage-in/lease/stage-out) (`src/web/vm_controller.py`, `src/tools/jupyter_exec.py`, `src/web/server.py`)
+- [x] VM Host Control Daemon (`:8890` systemd service + Zip-Slip archive guard + lease-aware `poweroff` watchdog) (`vm_daemon/`)
 - [ ] Multi-container Cloud Run packaging (`docker/ingress` Nginx/Caddy `:8080`, `deploy/service.yaml`, optional Terraform)
 - [ ] Optional Vertex AI Gemini LLM provider (`vertexai`)
 

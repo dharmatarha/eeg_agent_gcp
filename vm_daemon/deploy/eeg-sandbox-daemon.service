@@ -1,0 +1,15 @@
+[Unit]
+Description=EEG-ADK Sandbox VM Control Daemon (:8890)
+After=network-online.target docker.service eeg-sandbox-container.service
+Wants=network-online.target eeg-sandbox-container.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/eeg_agent_gcp
+EnvironmentFile=/run/eeg-sandbox/env
+ExecStart=/opt/eeg_agent_gcp/.venv/bin/uvicorn vm_daemon.app:app --host 0.0.0.0 --port 8890
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

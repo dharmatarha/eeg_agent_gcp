@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -1843,4 +1844,225 @@ class TestMilestone2GcsIntegration:
         with patch("src.web.server.resolve_run_id", return_value="bad/id"):
             resp = client.patch("/api/runs/bad-alias", json={"name": "valid"})
         assert resp.status_code == 400
+
+
+class TestMilestone3VmLifecycle:
+    """Offline tests for Phase 3/4 Compute Engine VM lifecycle wiring in server.py."""
+
+    @pytest.mark.asyncio
+    async def test_plan_rejection_never_wakes_sandbox_vm(self, tmp_path):
+        import src.web.server as srv
+        from src.web.db import init_db, insert_run
+
+        db_file = str(tmp_path / "m3_reject.sqlite")
+        init_db(db_file)
+        run_id = "run_20261215_m3_reject"
+        insert_run(db_file, run_id, "2026-12-15T08:00:00", "Analyze", "ingest", None, "/mnt/data/a.fif")
+
+        mock_graph = MagicMock()
+        mock_graph.get_state.return_value = MagicMock(values={"analysis_plan": "Plan v1"})
+        mock_vm = MagicMock()
+        hitl_ev = asyncio.Event()
+        events = []
+
+        class _RejectWs:
+            async def send_json(self, payload):
+                events.append(payload)
+                if payload.get("type") == "hitl_required":
+                    run_obj["hitl_decision"] = {"type": "hitl_response", "decision": "reject", "feedback": ""}
+                    hitl_ev.set()
+
+        run_obj = {
+            "run_id": run_id,
+            "directive": "Analyze",
+            "data_path": str(tmp_path / "a.fif"),
+            "container_data_path": "/mnt/data/a.fif",
+            "is_bids": False,
+            "initial_state": {"user_directive": "Analyze", "data_path": "/mnt/data/a.fif"},
+            "phase": srv.RunPhase.INGEST,
+            "graph_app": None,
+            "graph_config": None,
+            "task": None,
+            "event_log": [],
+            "event_lock": asyncio.Lock(),
+            "event_seq": 0,
+            "websockets": {_RejectWs()},
+            "hitl_event": hitl_ev,
+            "hitl_decision": None,
+            "cancel_event": __import__("threading").Event(),
+            "plan_rejected": False,
+            "cancelled": False,
+            "error": None,
+        }
+
+        with patch.object(srv, "DB_PATH", db_file), \
+             patch.object(srv, "active_run", run_obj), \
+             patch.object(srv, "_extract_metadata", return_value=("{}", False)), \
+             patch.object(srv, "build_workflow", return_value=mock_graph), \
+             patch.object(srv, "_run_graph_phase_1"), \
+             patch.object(srv, "_get_vm_controller", return_value=mock_vm):
+            await srv.run_execution_loop(run_id)
+
+        mock_vm.ensure_vm_running.assert_not_called()
+        mock_vm.stage_in.assert_not_called()
+        mock_vm.stage_out.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_approved_run_executes_full_vm_lifecycle_and_resets_gateway(self, tmp_path):
+        import src.tools.jupyter_exec as je
+        import src.web.server as srv
+        from src.web.db import init_db, insert_run
+
+        db_file = str(tmp_path / "m3_ok.sqlite")
+        init_db(db_file)
+        run_id = "run_20261215_m3_ok"
+        insert_run(db_file, run_id, "2026-12-15T08:05:00", "ERP", "ingest", None, "/mnt/data/bundle.zip")
+
+        mock_graph = MagicMock()
+        mock_graph.get_state.return_value = MagicMock(
+            values={
+                "analysis_plan": "Plan ERP",
+                "executed_code_blocks": [],
+                "generated_plots": [],
+                "is_approved": True,
+                "critic_feedback": "APPROVED",
+            }
+        )
+        mock_vm = MagicMock()
+        mock_vm.config = SimpleNamespace(jupyter_port=8888, lease_interval_seconds=60.0)
+        mock_vm.ensure_vm_running.return_value = "10.10.2.9"
+        mock_vm.wait_for_daemon_healthy.return_value = {"status": "ok", "jupyter_ready": True}
+        mock_vm.stage_in.return_value = {"container_data_path": "/mnt/data/bundle"}
+        mock_vm.stage_out.return_value = {"uploaded_files": []}
+
+        hitl_ev = asyncio.Event()
+        gateway_during_phase2 = []
+
+        class _ApproveWs:
+            async def send_json(self, payload):
+                if payload.get("type") == "hitl_required":
+                    run_obj["hitl_decision"] = {"type": "hitl_response", "decision": "approve", "feedback": ""}
+                    hitl_ev.set()
+
+        def _fake_phase2(_app, _cfg, on_event=None, cancel_event=None):
+            gateway_during_phase2.append(je._get_gateway_url())
+            return [("executor", {"executed_code_blocks": [], "generated_plots": []})]
+
+        run_obj = {
+            "run_id": run_id,
+            "directive": "ERP",
+            "data_path": str(tmp_path / "bundle.zip"),
+            "dataset_rel_path": "bundle.zip",
+            "container_data_path": "/mnt/data/bundle.zip",
+            "is_bids": False,
+            "initial_state": {"user_directive": "ERP", "data_path": "/mnt/data/bundle.zip"},
+            "phase": srv.RunPhase.INGEST,
+            "graph_app": None,
+            "graph_config": None,
+            "task": None,
+            "event_log": [],
+            "event_lock": asyncio.Lock(),
+            "event_seq": 0,
+            "websockets": {_ApproveWs()},
+            "hitl_event": hitl_ev,
+            "hitl_decision": None,
+            "cancel_event": __import__("threading").Event(),
+            "plan_rejected": False,
+            "cancelled": False,
+            "error": None,
+        }
+
+        with patch.object(srv, "DB_PATH", db_file), \
+             patch.object(srv, "active_run", run_obj), \
+             patch.object(srv, "_extract_metadata", return_value=("{}", False)), \
+             patch.object(srv, "build_workflow", return_value=mock_graph), \
+             patch.object(srv, "_run_graph_phase_1"), \
+             patch.object(srv, "_run_graph_phase_2", side_effect=_fake_phase2), \
+             patch.object(srv, "finalize_run", return_value={"summary": "Done", "is_approved": True, "plot_files": [], "report_path": "r", "pipeline_path": None}), \
+             patch.object(srv, "_get_vm_controller", return_value=mock_vm), \
+             patch("src.web.server.get_gcs_data_bucket", return_value="eeg-data-b"), \
+             pytest.MonkeyPatch.context() as mp:
+            mp.setenv("GCS_OUTPUT_BUCKET", "eeg-out-b")
+            await srv.run_execution_loop(run_id)
+
+        mock_vm.ensure_vm_running.assert_called_once()
+        mock_vm.wait_for_daemon_healthy.assert_called_once()
+        mock_vm.stage_in.assert_called_once_with(
+            "10.10.2.9", run_id, "bundle.zip", "eeg-data-b", "datasets"
+        )
+        # Archive extraction updated container_data_path into graph state before Phase 3
+        mock_graph.update_state.assert_any_call(
+            {"configurable": {"thread_id": run_id}},
+            {"data_path": "/mnt/data/bundle"},
+        )
+        assert gateway_during_phase2 == ["http://10.10.2.9:8888"]
+        mock_vm.stage_out.assert_called_once_with(
+            "10.10.2.9", run_id, "eeg-out-b", "output", True, True, True
+        )
+        assert je._runtime_gateway_url is None
+
+    @pytest.mark.asyncio
+    async def test_phase3_failure_cleans_scratch_via_stage_out_no_upload(self, tmp_path):
+        import src.tools.jupyter_exec as je
+        import src.web.server as srv
+        from src.web.db import init_db, insert_run
+
+        db_file = str(tmp_path / "m3_fail.sqlite")
+        init_db(db_file)
+        run_id = "run_20261215_m3_fail"
+        insert_run(db_file, run_id, "2026-12-15T08:10:00", "Fail run", "ingest", None, "/mnt/data/a.fif")
+
+        mock_graph = MagicMock()
+        mock_graph.get_state.return_value = MagicMock(values={"analysis_plan": "Plan"})
+        mock_vm = MagicMock()
+        mock_vm.config = SimpleNamespace(jupyter_port=8888, lease_interval_seconds=60.0)
+        mock_vm.ensure_vm_running.return_value = "10.10.2.9"
+        mock_vm.wait_for_daemon_healthy.return_value = {"status": "ok", "jupyter_ready": True}
+        mock_vm.stage_in.return_value = {"container_data_path": "/mnt/data/a.fif"}
+
+        hitl_ev = asyncio.Event()
+
+        class _ApproveWs:
+            async def send_json(self, payload):
+                if payload.get("type") == "hitl_required":
+                    run_obj["hitl_decision"] = {"type": "hitl_response", "decision": "approve", "feedback": ""}
+                    hitl_ev.set()
+
+        run_obj = {
+            "run_id": run_id,
+            "directive": "Fail run",
+            "data_path": str(tmp_path / "a.fif"),
+            "dataset_rel_path": "a.fif",
+            "container_data_path": "/mnt/data/a.fif",
+            "is_bids": False,
+            "initial_state": {"user_directive": "Fail run", "data_path": "/mnt/data/a.fif"},
+            "phase": srv.RunPhase.INGEST,
+            "graph_app": None,
+            "graph_config": None,
+            "task": None,
+            "event_log": [],
+            "event_lock": asyncio.Lock(),
+            "event_seq": 0,
+            "websockets": {_ApproveWs()},
+            "hitl_event": hitl_ev,
+            "hitl_decision": None,
+            "cancel_event": __import__("threading").Event(),
+            "plan_rejected": False,
+            "cancelled": False,
+            "error": None,
+        }
+
+        with patch.object(srv, "DB_PATH", db_file), \
+             patch.object(srv, "active_run", run_obj), \
+             patch.object(srv, "_extract_metadata", return_value=("{}", False)), \
+             patch.object(srv, "build_workflow", return_value=mock_graph), \
+             patch.object(srv, "_run_graph_phase_1"), \
+             patch.object(srv, "_run_graph_phase_2", side_effect=RuntimeError("sandbox crash")), \
+             patch.object(srv, "_get_vm_controller", return_value=mock_vm):
+            await srv.run_execution_loop(run_id)
+
+        mock_vm.stage_out.assert_called_once_with(
+            "10.10.2.9", run_id, None, "output", False, True, True
+        )
+        assert je._runtime_gateway_url is None
 
