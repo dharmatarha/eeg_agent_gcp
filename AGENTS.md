@@ -49,6 +49,7 @@ All **LLM inference, prompt orchestration, web search, RAG retrieval, and Vision
 | **`scientific_rag`** | Cloud Run (`:8000`) | Queries embedded writable ChromaDB (`neuroimage_methods` + `neuroimage_api` + KV parent docstore) at `CHROMA_DATA_DIR`, keeping Gemini `models/gemini-embedding-001` compatible. |
 | **`stateful_jupyter_exec`** | Cloud Run → Private VM (`:8888`) | Connects via Direct VPC Egress to `ws://<SANDBOX_VM_PRIVATE_IP>:8888` using `KG_AUTH_TOKEN`, creates/reuses an isolated per-run kernel, captures text/plots, and triggers `interrupt_kernel` + `delete_kernel` on timeout/cancel/completion. |
 | **`web_search`** | Cloud Run (`:8000`) | Uses `ddgs` directly over Cloud Run managed egress (requiring zero Cloud NAT and zero public internet access from the Sandbox VM). |
+| **`search_past_runs`** | Cloud Run (`:8000`) | Queries Cloud SQL / SQLite `runs_index` by partial name, ID, dataset, or summary (supporting `approved_only` and `templates_only` filters) so free-text directives can discover past protocols automatically. |
 | **`read_reference_run_file`** | Cloud Run (`:8000`) | Resolves referenced Run ID or Run Name in Cloud SQL `runs_index` and reads `analysis_pipeline.py`, `final_report.md`, or `run_memory.json` from `GCS_OUTPUT_BUCKET` (`output/{ref_id}/`). |
 
 ---
@@ -59,9 +60,9 @@ All **LLM inference, prompt orchestration, web search, RAG retrieval, and Vision
 2. **Single-Tenant Coordinator:** Cloud Run runs with `--max-instances=1`, `--no-cpu-throttling`, `--timeout=3600`, `asyncio.Lock` around `active_run` creation, and Uvicorn `--ws-ping-interval=25 --ws-ping-timeout=25`.
 3. **Resilient HITL & Replay:** Plans pause at `awaiting_hitl` for **Approve**, **Request Plan Revision**, or **Reject**. Clients accept either WebSocket actions or `POST /api/runs/{run_id}/hitl`, and reconnect with `?last_seq=<n>` without replaying stale frames.
 4. **Cloud SQL PostgreSQL + GCS Persistence:**
-   * `runs_index` and LangGraph checkpoints (`langgraph-checkpoint-postgres`) live in Cloud SQL PostgreSQL via Cloud SQL Auth Proxy (`/cloudsql/...`). Intermediate checkpoints are pruned on finalization.
+   * `runs_index` (including `created_by`, `reference_run_id`, `reference_run_ids`, and `is_template` columns) and LangGraph checkpoints (`langgraph-checkpoint-postgres`) live in Cloud SQL PostgreSQL via Cloud SQL Auth Proxy (`/cloudsql/...`). Intermediate checkpoints are pruned on finalization.
    * Large Base64 `plot_*.png` payloads are streamed directly to `gs://<bucket>/output/{run_id}/` and referenced by object path/URL rather than bloated into Postgres checkpoints or backend RAM.
-   * Finalized outputs (`final_report.md` with `<!-- AUDIT_APPENDIX_START -->`, `analysis_pipeline.py`, `run_memory.json`) are written to GCS so History, Summary, Final Report, and Reference Runs work with the VM off.
+   * Finalized outputs (`final_report.md` with `<!-- AUDIT_APPENDIX_START -->`, `analysis_pipeline.py`, and `run_memory.json` with `reuse_mode`, `methodology`, lineage IDs, and `is_template`) are written to GCS so History, Summary, Reference Preview (`GET /api/runs/{run_id}/memory`), Template Pinning (`PATCH /api/runs/{run_id}`), Final Report, and Reference Runs work with the VM off.
 5. **LLM Factory & Decoupled Embeddings:** `src/agents/llm_factory.py` supports Gemini (default), OpenRouter, DashScope, MiniMax, OpenAI-compatible/vLLM, and planned Vertex AI ADC (`vertexai`), while `get_embeddings()` stays decoupled on `models/gemini-embedding-001`.
 
 ---

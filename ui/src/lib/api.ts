@@ -6,6 +6,8 @@ import type {
   BrowseResponse,
   CreateRunRequest,
   CreateRunResponse,
+  ReuseMode,
+  RunMemoryPreview,
   RunSummary,
   SignedUploadDescriptor,
   UploadProgress,
@@ -19,6 +21,11 @@ export interface RunStateResponse {
   created_by?: string | null;
   summary?: string | null;
   timestamp?: string | null;
+  is_template?: boolean;
+  reference_run_id?: string | null;
+  reference_run_ids?: string[];
+  reference_run_name?: string | null;
+  reuse_mode?: ReuseMode;
   phase: string;
   state?: {
     user_directive?: string;
@@ -90,6 +97,7 @@ export interface ListRunsParams {
   q?: string;
   status?: string;
   approved_only?: boolean;
+  templates_only?: boolean;
   created_by?: string;
 }
 
@@ -99,6 +107,7 @@ export async function listRuns(params?: ListRunsParams): Promise<RunSummary[]> {
   if (params?.q?.trim()) qs.set("q", params.q.trim());
   if (params?.status) qs.set("status", params.status);
   if (params?.approved_only) qs.set("approved_only", "true");
+  if (params?.templates_only) qs.set("templates_only", "true");
   if (params?.created_by?.trim()) qs.set("created_by", params.created_by.trim());
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
   const data = await fetchJson<{ runs: RunSummary[] }>(`/api/runs${suffix}`);
@@ -174,11 +183,29 @@ export async function deleteRun(
 export async function renameRun(
   runId: string,
   name: string | null
-): Promise<{ run_id: string; name: string | null }> {
+): Promise<{ run_id: string; name: string | null; is_template?: boolean }> {
   return fetchJson(`/api/runs/${encodeURIComponent(runId)}`, {
     method: "PATCH",
     body: JSON.stringify({ name }),
   });
+}
+
+/** Update a run's name and/or template pin status. */
+export async function updateRunMetadata(
+  runId: string,
+  payload: { name?: string | null; is_template?: boolean }
+): Promise<{ run_id: string; name: string | null; is_template: boolean }> {
+  return fetchJson(`/api/runs/${encodeURIComponent(runId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** Fetch sanitized structured methodology & artifact preview for a reference run. */
+export async function getRunMemory(runId: string): Promise<RunMemoryPreview> {
+  return fetchJson<RunMemoryPreview>(
+    `/api/runs/${encodeURIComponent(runId)}/memory`
+  );
 }
 
 /** Generate or regenerate a short summary for a completed run. */

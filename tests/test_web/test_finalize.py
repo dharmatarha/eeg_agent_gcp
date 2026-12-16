@@ -499,4 +499,186 @@ class TestFinalizeRun:
         assert "\x1b" not in report_md
         assert "````" in report_md
 
+    def test_extract_methodology_heuristic_and_llm_merge(self):
+        """Extract preprocessing/epoch/spectral/connectivity fields and merge LLM refinement cleanly."""
+        from src.web.finalize import _extract_methodology_heuristic, extract_methodology_metadata
+
+        code = [
+            "import mne\nimport mne_bids\nimport mne_connectivity\nimport numpy as np\n"
+            "raw.resample(250)\n"
+            "raw.filter(l_freq=0.5, h_freq=40.0, fir_design='firwin')\n"
+            "raw.notch_filter(freqs=[50, 60])\n"
+            "raw.set_montage('biosemi128')\n"
+            "raw.set_eeg_reference('average')\n"
+            "raw.interpolate_bads()\n"
+            "epochs = mne.make_fixed_length_epochs(raw, duration=5.0)\n"
+            "psd = epochs.compute_psd(method='welch', fmin=0.5, fmax=40.0, n_fft=1024)\n"
+            "con = mne_connectivity.spectral_connectivity_epochs(epochs, method='imcoh', mode='multitaper', fmin=8.0, fmax=12.0, faverage=True)\n"
+        ]
+        heur = _extract_methodology_heuristic("\n".join(code), "Alpha connectivity with imcoh")
+        assert heur["schema_version"] == 1
+        assert heur["paradigm"] == "connectivity"
+        assert heur["preprocessing"]["resample_hz"] == 250.0
+        assert heur["preprocessing"]["bandpass_hz"] == [0.5, 40.0]
+        assert heur["preprocessing"]["fir_design"] == "firwin"
+        assert heur["preprocessing"]["notch_hz"] == [50.0, 60.0]
+        assert heur["preprocessing"]["montage"] == "biosemi128"
+        assert heur["preprocessing"]["reference"] == "average"
+        assert heur["preprocessing"]["bad_channels_handling"] == "interpolate_bads"
+        assert heur["epoching"]["mode"] == "fixed_length"
+        assert heur["epoching"]["duration_sec"] == 5.0
+        assert heur["spectral"] == {"method": "welch", "fmin_hz": 0.5, "fmax_hz": 40.0, "n_fft": 1024}
+        assert heur["connectivity"] == {"method": "imcoh", "mode": "multitaper", "fmin_hz": 8.0, "fmax_hz": 12.0, "faverage": True}
+        assert set(["mne", "mne-bids", "mne-connectivity", "numpy"]).issubset(set(heur["libraries"]))
+
+        mock_llm = MagicMock()
+        mock_llm.invoke.return_value = MagicMock(
+            content='```json\n{"schema_version": 99, "preprocessing": {"bandpass_hz": null, "ica": {"enabled": false}}, "notes": "Alpha imcoh pipeline"}\n```'
+        )
+        with patch("src.agents.llm_factory.get_llm", return_value=mock_llm):
+            merged = extract_methodology_metadata("Plan", code, use_llm=True)
+        assert merged["schema_version"] == 1
+        assert merged["preprocessing"]["bandpass_hz"] == [0.5, 40.0]
+        assert merged["notes"] == "Alpha imcoh pipeline"
+
+        with patch("src.agents.llm_factory.get_llm", side_effect=RuntimeError("offline")):
+            fallback = extract_methodology_metadata("Plan", code, use_llm=True)
+        assert fallback == heur
+
+    def test_finalize_persists_structured_methodology_and_reuse_mode(self, mock_app_and_state, tmp_path):
+        """finalize_run writes structured methodology and reuse_mode into run_memory.json."""
+        from src.web.finalize import extract_methodology_metadata
+
+        app, state = mock_app_and_state
+        state["reuse_mode"] = "strict_replicate"
+        state["executed_code_blocks"] = [
+            {"code": "import mne\nraw.filter(1.0, 30.0)", "logs": "ok", "error": False, "iteration": 1}
+        ]
+        result = finalize_run(
+            app,
+            {"configurable": {"thread_id": "test_run_method_016"}},
+            "test_run_method_016",
+            "Replicate filter",
+            output_base_dir=str(tmp_path),
+        )
+        with open(result["memory_path"], "r", encoding="utf-8") as f:
+            mem = json.load(f)
+        assert mem["reuse_mode"] == "strict_replicate"
+        assert mem["methodology"]["preprocessing"]["bandpass_hz"] == [1.0, 30.0]
+        assert result["methodology"]["preprocessing"]["bandpass_hz"] == [1.0, 30.0]
+
+        edge_code = [
+            "montage = mne.channels.make_standard_montage('standard_1020')\n"
+            "raw.set_montage(montage, on_missing='ignore')\n"
+            "psds, freqs = mne.time_frequency.psd_array_welch(data, sfreq=250.0, fmin=1.0, fmax=35.0, n_fft=512)\n"
+            "con = mne_connectivity.spectral_connectivity_epochs(epochs, method='wpli', fmin=[8.0], fmax=[12.0])\n"
+        ]
+        edge_method = extract_methodology_metadata("Edge case check", edge_code, use_llm=False)
+        assert edge_method["preprocessing"]["montage"] == "standard_1020"
+        assert edge_method["spectral"] == {"method": "welch", "fmin_hz": 1.0, "fmax_hz": 35.0, "n_fft": 512}
+        assert edge_method["connectivity"]["method"] == "wpli"
+        assert edge_method["connectivity"]["fmin_hz"] == 8.0
+        assert edge_method["connectivity"]["fmax_hz"] == 12.0
+
+    def test_extract_methodology_ignores_comments_parses_multi_imports_and_resists_llm_corruption(self):
+        """Commented calls don't pollute params, multi-imports work, and prose/empty LLM outputs preserve baseline."""
+        from src.web.finalize import extract_methodology_metadata
+
+        code = [
+            "import numpy as np, pandas as pd\n"
+            "from mne.preprocessing import ICA\n"
+            "# don't run raw.filter(1.0, 100.0) or raw.set_montage('bad_montage')\n"
+            "raw.filter(0.5, 30.0)\n"
+            "raw.set_montage('easycap-M1')\n"
+            "raw.set_eeg_reference()\n"
+            "epochs = mne.Epochs(raw, events, tmin=-0.2, tmax=0.8, baseline=(None, 0))\n"
+            "ica = ICA(n_components=20, method='fastica')\n"
+        ]
+        heur = extract_methodology_metadata("ERP analysis", code, use_llm=False)
+        assert heur["preprocessing"]["bandpass_hz"] == [0.5, 30.0]
+        assert heur["preprocessing"]["montage"] == "easycap-M1"
+        assert heur["preprocessing"]["reference"] == "average"
+        assert heur["preprocessing"]["ica"]["enabled"] is True
+        assert heur["preprocessing"]["ica"]["n_components"] == 20
+        assert heur["epoching"]["mode"] == "event_locked"
+        assert heur["epoching"]["tmin_sec"] == -0.2
+        assert heur["epoching"]["tmax_sec"] == 0.8
+        assert heur["epoching"]["baseline"] == [None, 0]
+        assert set(["mne", "numpy", "pandas"]).issubset(set(heur["libraries"]))
+
+        mock_llm = MagicMock()
+        mock_llm.invoke.return_value = MagicMock(
+            content=(
+                "Here is the extracted JSON:\n"
+                '{"unexpected_key": 123, "preprocessing": {"montage": "  ", "ica": {"enabled": false}}, '
+                '"libraries": [], "notes": "ERP pipeline"}'
+            )
+        )
+        with patch("src.agents.llm_factory.get_llm", return_value=mock_llm):
+            merged = extract_methodology_metadata("ERP", code, use_llm=True)
+        assert "unexpected_key" not in merged
+        assert merged["preprocessing"]["montage"] == "easycap-M1"
+        assert merged["preprocessing"]["ica"]["enabled"] is True
+        assert set(["mne", "numpy", "pandas"]).issubset(set(merged["libraries"]))
+        assert merged["notes"] == "ERP pipeline"
+
+    def test_finalize_persists_reference_lineage_and_preserves_template(self, mock_app_and_state, tmp_path):
+        """finalize_run extracts reference_run_id/reference_run_ids and preserves existing is_template via local & GCS store."""
+        from types import SimpleNamespace
+        from src.web.storage import GcsArtifactStore
+
+        app, state = mock_app_and_state
+        run_id = "test_run_lineage_017"
+        run_dir = tmp_path / run_id
+        run_dir.mkdir()
+        (run_dir / "run_memory.json").write_text(json.dumps({"is_template": True}))
+        state["reference_run"] = [
+            {"thread_id": "ref_1", "name": "sop-1"},
+            {"thread_id": "ref_2", "name": "sop-2"},
+        ]
+
+        res = finalize_run(app, {"configurable": {"thread_id": run_id}}, run_id, "Lineage test", output_base_dir=str(tmp_path))
+        with open(res["memory_path"], "r", encoding="utf-8") as f:
+            mem = json.load(f)
+        assert res["reference_run_id"] == "ref_1"
+        assert res["reference_run_ids"] == ["ref_1", "ref_2"]
+        assert mem["reference_run_id"] == "ref_1"
+        assert mem["reference_run_ids"] == ["ref_1", "ref_2"]
+        assert mem["is_template"] is True
+
+        # Verify is_template preservation through GcsArtifactStore
+        objects: dict[str, bytes] = {
+            f"output/{run_id}/run_memory.json": json.dumps({"is_template": True}).encode("utf-8")
+        }
+
+        class _MemBlob:
+            def __init__(self, name):
+                self.name = name
+
+            def upload_from_string(self, data: bytes, content_type: str = ""):
+                objects[self.name] = bytes(data)
+
+            def download_as_bytes(self):
+                return objects[self.name]
+
+            def exists(self):
+                return self.name in objects
+
+            def delete(self):
+                objects.pop(self.name, None)
+
+        fake_bucket = SimpleNamespace(blob=lambda name: _MemBlob(name), list_blobs=lambda prefix="": [])
+        fake_client = SimpleNamespace(bucket=lambda _name: fake_bucket)
+        store = GcsArtifactStore("unit-test-bucket", client=fake_client)
+        gcs_res = finalize_run(
+            app,
+            {"configurable": {"thread_id": run_id}},
+            run_id,
+            "Lineage GCS test",
+            artifact_store=store,
+        )
+        gcs_mem = json.loads(objects[f"output/{run_id}/run_memory.json"].decode("utf-8"))
+        assert gcs_res["reference_run_ids"] == ["ref_1", "ref_2"]
+        assert gcs_mem["is_template"] is True
+
 

@@ -30,7 +30,7 @@ import {
   submitHitlDecision,
   type RunStateResponse,
 } from "@/lib/api";
-import type { EegMessage, RunPhase, ServerEvent } from "@/lib/types";
+import type { EegMessage, ReuseMode, RunPhase, ServerEvent } from "@/lib/types";
 
 // ---------------------------------------------------------------------------
 // Context for imperative actions (HITL, cancel, phase tracking)
@@ -44,9 +44,15 @@ interface EegSessionContext {
   runDataPath: string | null;
   runApproved: boolean | null;
   runTimestamp: string | null;
+  isTemplate: boolean;
+  referenceRunId: string | null;
+  referenceRunIds: string[];
+  referenceRunName: string | null;
+  reuseMode: ReuseMode;
   planRejected: boolean;
   setRunName: (name: string | null) => void;
   setRunSummary: (summary: string | null) => void;
+  setIsTemplate: (isTemplate: boolean) => void;
   phase: RunPhase | null;
   isConnected: boolean;
   /** Connect to a run's WebSocket stream. */
@@ -70,9 +76,15 @@ const SessionCtx = createContext<EegSessionContext>({
   runDataPath: null,
   runApproved: null,
   runTimestamp: null,
+  isTemplate: false,
+  referenceRunId: null,
+  referenceRunIds: [],
+  referenceRunName: null,
+  reuseMode: "adapt_to_dataset",
   planRejected: false,
   setRunName: () => {},
   setRunSummary: () => {},
+  setIsTemplate: () => {},
   phase: null,
   isConnected: false,
   connect: async () => {},
@@ -247,6 +259,11 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
   const [runDataPath, setRunDataPath] = useState<string | null>(null);
   const [runApproved, setRunApproved] = useState<boolean | null>(null);
   const [runTimestamp, setRunTimestamp] = useState<string | null>(null);
+  const [isTemplate, setIsTemplate] = useState(false);
+  const [referenceRunId, setReferenceRunId] = useState<string | null>(null);
+  const [referenceRunIds, setReferenceRunIds] = useState<string[]>([]);
+  const [referenceRunName, setReferenceRunName] = useState<string | null>(null);
+  const [reuseMode, setReuseMode] = useState<ReuseMode>("adapt_to_dataset");
   const [planRejected, setPlanRejected] = useState(false);
   const [isConnected, setIsConnected] = useState(false);
 
@@ -396,6 +413,28 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
         : typeof memoryObj?.timestamp === "string"
           ? memoryObj.timestamp
           : null
+    );
+    setIsTemplate(Boolean(runState.is_template ?? memoryObj?.is_template));
+    const hydratedRefId =
+      runState.reference_run_id ??
+      (typeof memoryObj?.reference_run_id === "string"
+        ? memoryObj.reference_run_id
+        : null);
+    const hydratedRefIds = Array.isArray(runState.reference_run_ids)
+      ? runState.reference_run_ids
+      : Array.isArray(memoryObj?.reference_run_ids)
+        ? (memoryObj.reference_run_ids as string[])
+        : hydratedRefId
+          ? [hydratedRefId]
+          : [];
+    setReferenceRunId(hydratedRefId ?? hydratedRefIds[0] ?? null);
+    setReferenceRunIds(hydratedRefIds);
+    setReferenceRunName(runState.reference_run_name ?? null);
+    const rawReuseMode =
+      runState.reuse_mode ??
+      (typeof memoryObj?.reuse_mode === "string" ? memoryObj.reuse_mode : undefined);
+    setReuseMode(
+      rawReuseMode === "strict_replicate" ? "strict_replicate" : "adapt_to_dataset"
     );
     const { messages: hydrated, wasPlanRejected } = buildHydratedMessages(runState);
     setPlanRejected(wasPlanRejected);
@@ -766,6 +805,11 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
       setRunDataPath(null);
       setRunApproved(null);
       setRunTimestamp(null);
+      setIsTemplate(false);
+      setReferenceRunId(null);
+      setReferenceRunIds([]);
+      setReferenceRunName(null);
+      setReuseMode("adapt_to_dataset");
       setPhase(null);
       setMessages([]);
 
@@ -982,9 +1026,15 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
     runDataPath,
     runApproved,
     runTimestamp,
+    isTemplate,
+    referenceRunId,
+    referenceRunIds,
+    referenceRunName,
+    reuseMode,
     planRejected,
     setRunName,
     setRunSummary,
+    setIsTemplate,
     phase,
     isConnected,
     connect,

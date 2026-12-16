@@ -2335,4 +2335,150 @@ def test_critic_retry_resets_per_iteration_stream_counters():
         loop.close()
 
 
+def test_create_run_passes_reuse_mode_and_callback_logs_search_past_runs(client):
+    import uuid
+    import src.web.server as srv
+
+    captured = {}
+
+    async def fake_loop(run_id: str):
+        captured["reuse_mode"] = srv.active_run["initial_state"].get("reuse_mode")
+        srv.active_run = None
+
+    with patch("src.web.server.run_execution_loop", side_effect=fake_loop):
+        resp = client.post(
+            "/api/runs",
+            json={
+                "data_path": "sample.fif",
+                "directive": "Follow ref",
+                "reuse_mode": "strict_replicate",
+            },
+        )
+    assert resp.status_code == 200
+    assert captured.get("reuse_mode") == "strict_replicate"
+
+    events = []
+
+    async def collect(ev):
+        events.append(ev)
+
+    loop = asyncio.new_event_loop()
+    try:
+        cb = srv.AgentProgressCallbackHandler("run_cb_search", loop, collect)
+
+        def _fire_callbacks():
+            tid = uuid.uuid4()
+            cb.on_tool_start({"name": "search_past_runs"}, json.dumps({"query": "alpha"}), run_id=tid)
+            cb.on_tool_end(json.dumps({"returned": 1}), run_id=tid)
+
+        async def _drive():
+            await asyncio.to_thread(_fire_callbacks)
+            await asyncio.sleep(0.05)
+
+        with patch.object(srv, "active_run", {"run_id": "run_cb_search", "phase": srv.RunPhase.PLANNING}):
+            loop.run_until_complete(_drive())
+        msgs = [e.get("message", "") for e in events]
+        assert any("Searching past runs matching 'alpha'" in m for m in msgs)
+        assert any("Past run search completed." in m for m in msgs)
+    finally:
+        loop.close()
+
+
+def test_multi_ref_create_template_patch_and_memory_preview_endpoint(client, output_dir):
+    import src.web.server as srv
+    from src.web.db import get_run_by_id, insert_run
+
+    db_target = srv._get_db_target()
+    # Seed two reference runs with run_memory.json
+    for idx, (rid, rname) in enumerate([("run_ref_a", "preproc-sop"), ("run_ref_b", "conn-sop")], start=1):
+        rdir = output_dir / rid
+        rdir.mkdir(exist_ok=True)
+        (rdir / "run_memory.json").write_text(
+            json.dumps({
+                "thread_id": rid,
+                "name": rname,
+                "summary": f"Summary {idx}",
+                "user_directive": f"Dir {idx}",
+                "data_path": "/mnt/data/sample.fif",
+                "is_approved": True,
+                "raw_metadata": {"huge_secret_channels": ["C1", "C2"]},
+                "methodology": {"paradigm": "spectral" if idx == 1 else "connectivity"},
+                "artifacts": {"pipeline_script": f"output/{rid}/analysis_pipeline.py"},
+            })
+        )
+        insert_run(db_target, rid, f"2026-12-16T08:0{idx}:00", f"Dir {idx}", "completed", True, "/mnt/data/sample.fif", name=rname)
+
+    # Pin template preserves existing name; filter via GET /api/runs?templates_only=true
+    patch_tpl = client.patch("/api/runs/preproc-sop", json={"is_template": True})
+    assert patch_tpl.status_code == 200
+    assert patch_tpl.json()["name"] == "preproc-sop"
+    assert patch_tpl.json()["is_template"] is True
+    assert get_run_by_id(db_target, "run_ref_a")["name"] == "preproc-sop"
+
+    tpl_list = client.get("/api/runs", params={"templates_only": "true"})
+    assert tpl_list.status_code == 200
+    assert [r["run_id"] for r in tpl_list.json()["runs"]] == ["run_ref_a"]
+
+    # GET /api/runs/{id}/memory returns sanitized preview (no raw_metadata) and rejects missing/traversal
+    mem_resp = client.get("/api/runs/preproc-sop/memory")
+    assert mem_resp.status_code == 200
+    mem_data = mem_resp.json()
+    assert mem_data["run_id"] == "run_ref_a"
+    assert mem_data["is_template"] is True
+    assert mem_data["methodology"] == {"paradigm": "spectral"}
+    assert "raw_metadata" not in mem_data
+    assert client.get("/api/runs/missing_xyz/memory").status_code == 404
+
+    # GET /api/runs/{id}/memory also works against mocked GCS ArtifactStore
+    fake_store = MagicMock()
+    fake_store.exists.return_value = True
+    fake_store.read_text.return_value = json.dumps({
+        "thread_id": "run_ref_a",
+        "name": "preproc-sop",
+        "methodology": {"paradigm": "spectral"},
+        "raw_metadata": {"secret": "hidden"},
+    })
+    with patch("src.web.server._get_artifact_store", return_value=fake_store):
+        gcs_mem_resp = client.get("/api/runs/preproc-sop/memory")
+    assert gcs_mem_resp.status_code == 200
+    assert "raw_metadata" not in gcs_mem_resp.json()
+
+    # Enforce max 3 references
+    too_many = client.post(
+        "/api/runs",
+        json={"data_path": "sample.fif", "directive": "D", "reference_run_ids": ["r1", "r2", "r3", "r4"]},
+    )
+    assert too_many.status_code == 400
+
+    # Multi-reference run creation stores canonical lineage in DB & initial_state and hydrates reference_run_name
+    captured = {}
+
+    async def fake_loop(run_id: str):
+        captured["ref"] = srv.active_run["initial_state"].get("reference_run")
+        srv.active_run = None
+
+    with patch("src.web.server.run_execution_loop", side_effect=fake_loop):
+        created = client.post(
+            "/api/runs",
+            json={
+                "data_path": "sample.fif",
+                "directive": "Combine refs",
+                "reference_run_ids": ["preproc-sop", "conn-sop"],
+                "reuse_mode": "strict_replicate",
+            },
+        )
+    assert created.status_code == 200
+    c_body = created.json()
+    assert c_body["reference_run_id"] == "run_ref_a"
+    assert c_body["reference_run_ids"] == ["run_ref_a", "run_ref_b"]
+    assert isinstance(captured["ref"], list) and len(captured["ref"]) == 2
+
+    state_resp = client.get(f"/api/runs/{c_body['run_id']}/state")
+    assert state_resp.status_code == 200
+    st = state_resp.json()
+    assert st["reference_run_id"] == "run_ref_a"
+    assert st["reference_run_name"] == "preproc-sop"
+    assert st["reference_run_ids"] == ["run_ref_a", "run_ref_b"]
+
+
 

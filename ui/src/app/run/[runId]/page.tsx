@@ -70,8 +70,14 @@ function SessionContent() {
     runDataPath,
     runApproved,
     runTimestamp,
+    isTemplate,
+    referenceRunId,
+    referenceRunIds,
+    referenceRunName,
+    reuseMode,
     setRunName,
     setRunSummary,
+    setIsTemplate,
   } = useEegSession();
   const effectiveRunId = sessionRunId || routeRunId;
   const [activeTab, setActiveTab] = useState<
@@ -441,7 +447,16 @@ function SessionContent() {
                 timestamp={runTimestamp}
                 codeCount={codeBlocks.filter((b) => !b.metadata?.error).length}
                 plotCount={plots.length}
+                isTemplate={isTemplate}
+                referenceRunId={referenceRunId}
+                referenceRunIds={referenceRunIds}
+                referenceRunName={referenceRunName}
+                reuseMode={reuseMode}
                 onSummaryUpdated={(newSummary) => setRunSummary(newSummary)}
+                onTemplateUpdated={(nextTpl) => {
+                  setIsTemplate(nextTpl);
+                  setSidebarRefreshKey((k) => k + 1);
+                }}
                 onSelectTab={setActiveTab}
               />
             </div>

@@ -167,12 +167,49 @@ def _normalize_name(name: Optional[str]) -> Optional[str]:
     return cleaned if cleaned else None
 
 
+def _normalize_reference_ids(
+    reference_run_id: Optional[str] = None,
+    reference_run_ids: Optional[List[str]] = None,
+) -> tuple[Optional[str], List[str]]:
+    """Canonicalize reference run IDs into (primary_id, ordered_unique_list)."""
+    ordered: List[str] = []
+    seen = set()
+    for item in [reference_run_id, *(reference_run_ids or [])]:
+        cleaned = _normalize_name(item)
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            ordered.append(cleaned)
+    primary = ordered[0] if ordered else None
+    return primary, ordered
+
+
+def _parse_reference_ids(primary: Optional[str], raw_json: Optional[str]) -> List[str]:
+    """Decode serialized `reference_run_ids` JSON while guaranteeing primary inclusion."""
+    parsed: List[str] = []
+    if raw_json:
+        try:
+            data = json.loads(raw_json)
+            if isinstance(data, list):
+                parsed = [str(x).strip() for x in data if str(x).strip()]
+        except Exception:
+            parsed = []
+    _, ordered = _normalize_reference_ids(primary, parsed)
+    return ordered
+
+
 def _row_to_run_dict(row: tuple) -> Dict[str, Any]:
     """Convert a runs_index SELECT row into a dictionary."""
     approved_val = row[4]
     is_approved = None
     if approved_val is not None:
         is_approved = True if approved_val == 1 else False
+
+    ref_id = row[10] if len(row) > 10 else None
+    raw_ref_ids = row[11] if len(row) > 11 else None
+    is_template_val = row[12] if len(row) > 12 else 0
+    norm_primary, norm_list = _normalize_reference_ids(
+        ref_id, _parse_reference_ids(ref_id, raw_ref_ids)
+    )
 
     return {
         "run_id": row[0],
@@ -185,6 +222,9 @@ def _row_to_run_dict(row: tuple) -> Dict[str, Any]:
         "summary": row[7] if len(row) > 7 else None,
         "failure_reason": row[8] if len(row) > 8 else None,
         "created_by": row[9] if len(row) > 9 else None,
+        "reference_run_id": norm_primary,
+        "reference_run_ids": norm_list,
+        "is_template": bool(is_template_val),
     }
 
 
@@ -226,20 +266,44 @@ def init_db(db_path: str) -> None:
                 name TEXT,
                 summary TEXT,
                 failure_reason TEXT,
-                created_by TEXT
+                created_by TEXT,
+                reference_run_id TEXT,
+                reference_run_ids TEXT,
+                is_template INTEGER NOT NULL DEFAULT 0
             )
         """)
 
         if is_pg:
-            for col in ("name", "summary", "failure_reason", "created_by"):
+            for col in (
+                "name",
+                "summary",
+                "failure_reason",
+                "created_by",
+                "reference_run_id",
+                "reference_run_ids",
+            ):
                 conn.execute(f"ALTER TABLE runs_index ADD COLUMN IF NOT EXISTS {col} TEXT")
+            conn.execute(
+                "ALTER TABLE runs_index ADD COLUMN IF NOT EXISTS is_template INTEGER NOT NULL DEFAULT 0"
+            )
         else:
             existing_cols = {
                 row[1] for row in conn.execute("PRAGMA table_info(runs_index)").fetchall()
             }
-            for col in ("name", "summary", "failure_reason", "created_by"):
+            for col in (
+                "name",
+                "summary",
+                "failure_reason",
+                "created_by",
+                "reference_run_id",
+                "reference_run_ids",
+            ):
                 if col not in existing_cols:
                     conn.execute(f"ALTER TABLE runs_index ADD COLUMN {col} TEXT")
+            if "is_template" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE runs_index ADD COLUMN is_template INTEGER NOT NULL DEFAULT 0"
+                )
 
         conn.execute(
             """
@@ -263,6 +327,9 @@ def insert_run(
     summary: Optional[str] = None,
     failure_reason: Optional[str] = None,
     created_by: Optional[str] = None,
+    reference_run_id: Optional[str] = None,
+    reference_run_ids: Optional[List[str]] = None,
+    is_template: bool = False,
 ) -> None:
     """Insert or update a run record into `runs_index`."""
     is_pg = is_postgres_target(db_path)
@@ -272,6 +339,9 @@ def insert_run(
         approved_val = 1 if is_approved else 0
     clean_name = _normalize_name(name)
     clean_creator = _normalize_name(created_by)
+    primary_ref, ref_list = _normalize_reference_ids(reference_run_id, reference_run_ids)
+    ref_ids_json = json.dumps(ref_list) if ref_list else None
+    template_val = 1 if is_template else 0
 
     values = (
         run_id,
@@ -284,14 +354,17 @@ def insert_run(
         summary,
         failure_reason,
         clean_creator,
+        primary_ref,
+        ref_ids_json,
+        template_val,
     )
 
     with _db_connection(db_path) as conn:
-        placeholders = ", ".join([ph] * 10)
+        placeholders = ", ".join([ph] * 13)
         conn.execute(
             f"""
             INSERT INTO runs_index
-            (run_id, timestamp, directive, status, is_approved, data_path, name, summary, failure_reason, created_by)
+            (run_id, timestamp, directive, status, is_approved, data_path, name, summary, failure_reason, created_by, reference_run_id, reference_run_ids, is_template)
             VALUES ({placeholders})
             ON CONFLICT (run_id) DO UPDATE SET
                 timestamp = EXCLUDED.timestamp,
@@ -302,7 +375,10 @@ def insert_run(
                 name = EXCLUDED.name,
                 summary = EXCLUDED.summary,
                 failure_reason = EXCLUDED.failure_reason,
-                created_by = EXCLUDED.created_by
+                created_by = EXCLUDED.created_by,
+                reference_run_id = EXCLUDED.reference_run_id,
+                reference_run_ids = EXCLUDED.reference_run_ids,
+                is_template = EXCLUDED.is_template
             """,
             values,
         )
@@ -390,14 +466,44 @@ def update_run_summary(db_path: str, run_id: str, summary: Optional[str]) -> boo
         return (cursor.rowcount or 0) > 0
 
 
+def update_run_template(db_path: str, run_id: str, is_template: bool) -> bool:
+    """Pin or unpin a run as a reusable protocol template in `runs_index`."""
+    ph = _ph(is_postgres_target(db_path))
+    with _db_connection(db_path) as conn:
+        cursor = conn.execute(
+            f"UPDATE runs_index SET is_template = {ph} WHERE run_id = {ph}",
+            (1 if is_template else 0, run_id),
+        )
+        return (cursor.rowcount or 0) > 0
+
+
+def update_run_reference_lineage(
+    db_path: str,
+    run_id: str,
+    reference_run_id: Optional[str] = None,
+    reference_run_ids: Optional[List[str]] = None,
+) -> bool:
+    """Persist resolved parent reference run IDs on `runs_index` for lineage tracking."""
+    ph = _ph(is_postgres_target(db_path))
+    primary_ref, ref_list = _normalize_reference_ids(reference_run_id, reference_run_ids)
+    ref_ids_json = json.dumps(ref_list) if ref_list else None
+    with _db_connection(db_path) as conn:
+        cursor = conn.execute(
+            f"UPDATE runs_index SET reference_run_id = {ph}, reference_run_ids = {ph} WHERE run_id = {ph}",
+            (primary_ref, ref_ids_json, run_id),
+        )
+        return (cursor.rowcount or 0) > 0
+
+
 def search_runs(
     db_path: str,
     q: Optional[str] = None,
     status: Optional[str] = None,
     approved_only: bool = False,
     created_by: Optional[str] = None,
+    templates_only: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Query runs_index with optional multi-token search and status/approval/creator filters."""
+    """Query runs_index with optional multi-token search and status/approval/creator/template filters."""
     ph = _ph(is_postgres_target(db_path))
     clauses: List[str] = []
     params: List[Any] = []
@@ -428,8 +534,12 @@ def search_runs(
         clauses.append(f"lower(COALESCE(created_by, '')) = lower({ph})")
         params.append(created_by.strip())
 
+    if templates_only:
+        clauses.append("is_template = 1")
+
     sql = (
-        "SELECT run_id, timestamp, directive, status, is_approved, data_path, name, summary, failure_reason, created_by "
+        "SELECT run_id, timestamp, directive, status, is_approved, data_path, name, summary, "
+        "failure_reason, created_by, reference_run_id, reference_run_ids, is_template "
         "FROM runs_index"
     )
     if clauses:
@@ -460,7 +570,8 @@ def get_run_by_id(db_path: str, run_id: str) -> Optional[Dict[str, Any]]:
     try:
         with _db_connection(db_path) as conn:
             cursor = conn.execute(
-                "SELECT run_id, timestamp, directive, status, is_approved, data_path, name, summary, failure_reason, created_by "
+                "SELECT run_id, timestamp, directive, status, is_approved, data_path, name, summary, "
+                "failure_reason, created_by, reference_run_id, reference_run_ids, is_template "
                 f"FROM runs_index WHERE run_id = {ph}",
                 (run_id,),
             )
@@ -678,6 +789,10 @@ def sync_past_runs(db_path: str, output_dir: str) -> None:
                 name = _normalize_name(mem.get("name"))
                 summary = mem.get("summary")
                 created_by = _normalize_name(mem.get("created_by"))
+                reference_run_id = _normalize_name(mem.get("reference_run_id"))
+                raw_refs = mem.get("reference_run_ids")
+                reference_run_ids = raw_refs if isinstance(raw_refs, list) else None
+                is_template = bool(mem.get("is_template", False))
 
                 if name and name.lower() in used_names:
                     logger.warning(
@@ -700,6 +815,9 @@ def sync_past_runs(db_path: str, output_dir: str) -> None:
                     name=name,
                     summary=summary,
                     created_by=created_by,
+                    reference_run_id=reference_run_id,
+                    reference_run_ids=reference_run_ids,
+                    is_template=is_template,
                 )
                 indexed_runs.add(run_id)
                 sync_count += 1
