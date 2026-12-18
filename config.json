@@ -54,15 +54,12 @@
   },
   "agents": {
     "planner": {
-      "provider": "gemini",
       "model": "gemini-4-neon"
     },
     "executor": {
-      "provider": "gemini",
       "model": "gemini-4-hydrogen"
     },
     "critic": {
-      "provider": "gemini",
       "model": "gemini-4-neon"
     }
   }

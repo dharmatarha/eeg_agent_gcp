@@ -177,6 +177,11 @@ gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
 gcloud iam service-accounts add-iam-policy-binding "${CONTROL_PLANE_EMAIL}" \
   --member="serviceAccount:${CONTROL_PLANE_EMAIL}" \
   --role="roles/iam.serviceAccountTokenCreator"
+
+# Optional: grant Vertex AI inference access if using LLM_PROVIDER=vertexai / EMBEDDING_PROVIDER=vertexai (ADC)
+# gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+#   --member="serviceAccount:${CONTROL_PLANE_EMAIL}" \
+#   --role="roles/aiplatform.user"
 ```
 
 Bind Artifact Registry and logging permissions for `eeg-sandbox-vm-sa` (bucket and secret bindings are added in Steps 4–5):
@@ -469,7 +474,7 @@ The repository includes `docker/ingress/` (unprivileged Nginx `:8080` proxy), `d
 apiVersion: serving.knative.dev/v1
 kind: Service
 metadata:
-  name: eeg-agent-dev
+  name: "${SERVICE_NAME}"
   annotations:
     run.googleapis.com/launch-stage: BETA
 spec:
@@ -498,13 +503,21 @@ spec:
       containers:
         # 1. Ingress Reverse Proxy (:8080) -> /api/* to :8000 (REST+WS), /* to :3000
         - name: ingress
-          image: "${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/ingress:latest"
+          image: "${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/ingress:${IMAGE_TAG}"
           dependsOn:
             - frontend
             - backend
           ports:
             - name: http1
               containerPort: 8080
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 6
           resources:
             limits:
               cpu: "250m"
@@ -512,12 +525,14 @@ spec:
 
         # 2. Next.js Standalone UI (built with NEXT_PUBLIC_API_URL=/)
         - name: frontend
-          image: "${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/frontend:latest"
+          image: "${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/frontend:${IMAGE_TAG}"
           startupProbe:
             tcpSocket:
               port: 3000
             initialDelaySeconds: 2
             periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
           env:
             - name: PORT
               value: "3000"
@@ -530,14 +545,19 @@ spec:
 
         # 3. FastAPI + LangGraph Orchestrator + Writable Embedded ChromaDB
         - name: backend
-          image: "${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/backend:latest"
+          image: "${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/backend:${IMAGE_TAG}"
           startupProbe:
-            tcpSocket:
+            httpGet:
+              path: /healthz
               port: 8000
             initialDelaySeconds: 3
             periodSeconds: 5
-          command: ["uvicorn", "src.web.server:app"]
+            timeoutSeconds: 3
+            failureThreshold: 36
+          command: ["/usr/local/bin/entrypoint.backend.sh"]
           args:
+            - "uvicorn"
+            - "src.web.server:app"
             - "--host"
             - "127.0.0.1"
             - "--port"
@@ -571,6 +591,8 @@ spec:
               value: "/workspace/data"
             - name: CHROMA_DATA_DIR
               value: "/tmp/chroma_data"
+            - name: CHROMA_GCS_URI
+              value: "gs://${BUCKET_NAME}/rag/chroma_data"
             - name: SANDBOX_PROBE_ON_PLAN
               value: "false"
             - name: SANDBOX_MEMORY_LIMIT

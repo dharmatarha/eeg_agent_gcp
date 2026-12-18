@@ -256,3 +256,21 @@ def test_get_embeddings_vertexai_and_missing_project(monkeypatch):
         monkeypatch.delenv(var, raising=False)
     with pytest.raises(ValueError, match="VERTEX_AI_PROJECT"):
         get_embeddings()
+
+
+def test_vertexai_empty_model_raises_and_config_json_no_redundant_role_provider(monkeypatch):
+    import json
+    from src import config
+
+    cfg_path = os.path.join(config.PROJECT_ROOT, "config.json")
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        disk_cfg = json.load(f)
+    for role_name in ("planner", "executor", "critic"):
+        assert "provider" not in disk_cfg["agents"][role_name]
+
+    monkeypatch.setenv("LLM_PROVIDER", "vertexai")
+    monkeypatch.setenv("GCP_PROJECT_ID", "my-eeg-project")
+    monkeypatch.setitem(config.config, "vertexai_model", "")
+    monkeypatch.setitem(config.config, "gemini_model", "")
+    with pytest.raises(ValueError, match="No model configured"):
+        get_llm()

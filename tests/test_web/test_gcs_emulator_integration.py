@@ -284,3 +284,47 @@ def test_gcs_artifact_store_tree_and_vm_staging_over_http(gcs_emulator, tmp_path
     assert not os.path.exists(out_dir)
     assert not any((scratch_root / "data").iterdir())
     assert store.read_bytes("run_stage_http", "plot_1.png") == png_bytes
+
+
+def test_backend_entrypoint_downloads_chroma_from_gcs_emulator(gcs_emulator, tmp_path):
+    import subprocess
+    import sys
+
+    client, _state = gcs_emulator
+    bucket = client.bucket("test-eeg-bucket")
+    bucket.blob("rag/chroma_data/chroma.sqlite3").upload_from_string(b"SQLite format 3\x00gcs")
+    bucket.blob("rag/chroma_data/hnsw/index.bin").upload_from_string(b"HNSW-INDEX-BYTES")
+
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    entrypoint = os.path.join(repo_root, "docker", "entrypoint.backend.sh")
+    chroma_out = tmp_path / "chroma_out"
+    env = {
+        **os.environ,
+        "PYTHON_BIN": sys.executable,
+        "CHROMA_DATA_DIR": str(chroma_out),
+        "CHROMA_GCS_URI": "gs://test-eeg-bucket/rag/chroma_data",
+    }
+    proc = subprocess.run(
+        [entrypoint, sys.executable, "-c", "print('BOOTSTRAPPED')"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "BOOTSTRAPPED" in proc.stdout
+    assert (chroma_out / "chroma.sqlite3").read_bytes() == b"SQLite format 3\x00gcs"
+    assert (chroma_out / "hnsw" / "index.bin").read_bytes() == b"HNSW-INDEX-BYTES"
+    assert (chroma_out / ".chroma_ready").is_file()
+
+    # Second run skips re-download because chroma.sqlite3 already exists
+    proc2 = subprocess.run(
+        [entrypoint, sys.executable, "-c", "print('SECOND_BOOT')"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc2.returncode == 0, proc2.stderr
+    assert "Downloading" not in proc2.stderr
+    assert "SECOND_BOOT" in proc2.stdout

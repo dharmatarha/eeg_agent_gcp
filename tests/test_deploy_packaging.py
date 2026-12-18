@@ -22,6 +22,7 @@ def test_cloudbuild_yaml_valid():
         doc = yaml.safe_load(f)
     step_ids = [s["id"] for s in doc["steps"]]
     assert step_ids == ["build-ingress", "build-frontend", "build-backend", "build-sandbox"]
+    assert all(s.get("waitFor") == ["-"] for s in doc["steps"])
     assert len(doc["images"]) == 4
 
 
@@ -34,8 +35,12 @@ def test_nginx_conf_has_iap_websocket_and_healthz():
     assert "location /api/" in conf
     assert "proxy_pass http://127.0.0.1:8000;" in conf
     assert "proxy_pass http://127.0.0.1:3000;" in conf
-    assert "X-Goog-Authenticated-User-Email" in conf
+    assert "map $http_x_forwarded_proto $forwarded_proto" in conf
+    assert "proxy_set_header X-Forwarded-Proto $forwarded_proto;" in conf
+    assert "proxy_set_header X-Goog-Authenticated-User-Email" in conf
+    assert "proxy_set_header X-Goog-Authenticated-User-Id" in conf
     assert "proxy_set_header Upgrade $http_upgrade;" in conf
+    assert "gzip off;" in conf
 
 
 def test_render_and_deploy_dry_run_and_missing_env(tmp_path):
@@ -88,6 +93,9 @@ def test_render_and_deploy_dry_run_and_missing_env(tmp_path):
     assert set(containers.keys()) == {"ingress", "frontend", "backend"}
     assert containers["ingress"]["dependsOn"] == ["frontend", "backend"]
     assert containers["backend"]["startupProbe"]["httpGet"]["path"] == "/healthz"
+    assert containers["backend"]["startupProbe"]["failureThreshold"] == 36
+    backend_env = {e["name"]: e for e in containers["backend"]["env"]}
+    assert backend_env["CHROMA_GCS_URI"]["value"].startswith("gs://")
 
 
 def test_backend_entrypoint_copies_chroma_dir_and_execs(tmp_path):

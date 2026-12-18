@@ -152,6 +152,8 @@ def get_llm(
                 "Missing required API key environment variable 'GOOGLE_API_KEY' for LLM provider 'gemini'."
             )
         model = role_settings.get("model") or config.get_val("gemini_model", "GEMINI_MODEL")
+        if not model:
+            raise ValueError(f"No model configured for LLM provider '{provider}' (role={role or 'default'}).")
         kwargs: dict[str, Any] = {
             "model": model,
             "google_api_key": api_key,
@@ -167,6 +169,8 @@ def get_llm(
             or config.get_val("vertexai_model", "VERTEX_AI_MODEL")
             or config.get_val("gemini_model", "GEMINI_MODEL")
         )
+        if not model:
+            raise ValueError(f"No model configured for LLM provider '{provider}' (role={role or 'default'}).")
         kwargs = {
             "model": model,
             "vertexai": True,
@@ -234,7 +238,10 @@ def get_embeddings():
     model_name = config.get_val("embedding_model", "EMBEDDING_MODEL")
 
     if embedding_provider not in {"gemini", "vertexai"} and not config.is_testing:
-        chroma_sqlite = os.path.join(config.PROJECT_ROOT, "chroma_data", "chroma.sqlite3")
+        chroma_dir = os.environ.get("CHROMA_DATA_DIR", "").strip() or os.path.join(
+            config.PROJECT_ROOT, "chroma_data"
+        )
+        chroma_sqlite = os.path.join(chroma_dir, "chroma.sqlite3")
         if os.path.exists(chroma_sqlite):
             logger.warning(
                 "embedding_provider is '%s' (%s), but an existing chroma_data store was found. "

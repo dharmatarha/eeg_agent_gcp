@@ -43,6 +43,8 @@ spec:
               port: 8080
             initialDelaySeconds: 1
             periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 6
           resources:
             limits:
               cpu: "250m"
@@ -56,6 +58,8 @@ spec:
               port: 3000
             initialDelaySeconds: 2
             periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
           env:
             - name: PORT
               value: "3000"
@@ -75,6 +79,8 @@ spec:
               port: 8000
             initialDelaySeconds: 3
             periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 36
           command: ["/usr/local/bin/entrypoint.backend.sh"]
           args:
             - "uvicorn"
@@ -122,6 +128,9 @@ spec:
               value: "2g"
             - name: IAP_ADMIN_EMAILS
               value: "${DEV_USER_EMAIL}"
+            # Default uses Google AI Studio via GOOGLE_API_KEY. To switch cleanly to Vertex AI ADC,
+            # set LLM_PROVIDER=vertexai, EMBEDDING_PROVIDER=vertexai, VERTEX_AI_LOCATION=${REGION},
+            # and override PLANNER_LLM_MODEL / EXECUTOR_LLM_MODEL / CRITIC_LLM_MODEL if needed.
             - name: GOOGLE_API_KEY
               valueFrom:
                 secretKeyRef:
