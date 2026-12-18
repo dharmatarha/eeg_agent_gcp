@@ -84,8 +84,8 @@ Key GCP-native modules planned for implementation in this repository:
 - [x] Direct GCS List Objects `/api/data/browse` + `POST /api/data/upload-urls` (V4 Signed URL / Resumable / BIDS batch uploads + UI in `src/web/gcs_data.py` & `ui/`)
 - [x] Compute Engine VM lifecycle orchestrator (`STOPPING` wait, `instances.start`, `:8890` health/stage-in/lease/stage-out) (`src/web/vm_controller.py`, `src/tools/jupyter_exec.py`, `src/web/server.py`)
 - [x] VM Host Control Daemon (`:8890` systemd service + Zip-Slip archive guard + lease-aware `poweroff` watchdog) (`vm_daemon/`)
-- [ ] Multi-container Cloud Run packaging (`docker/ingress` Nginx/Caddy `:8080`, `deploy/service.yaml`, optional Terraform)
-- [ ] Optional Vertex AI Gemini LLM provider (`vertexai`)
+- [x] Multi-container Cloud Run packaging (`docker/ingress` Nginx `:8080`, `docker/entrypoint.backend.sh`, `deploy/service.yaml`, `deploy/cloudbuild.yaml`, `deploy/render_and_deploy.sh`; Terraform remains optional)
+- [x] Optional Vertex AI Gemini LLM & embeddings provider (`vertexai` via ADC in `src/agents/llm_factory.py`)
 
 ---
 

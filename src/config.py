@@ -14,6 +14,8 @@ CONFIG_PATH = os.path.join(PROJECT_ROOT, "config.json")
 DEFAULT_CONFIG = {
     "llm_provider": "vllm",
     "gemini_model": "gemini-1.5-pro",
+    "vertexai_model": "gemini-2.5-flash",
+    "vertexai_location": "us-central1",
     "vllm_api_base": "http://localhost:8000/v1",
     "vllm_api_key": "EMPTY",
     "vllm_model": "mistralai/Mixtral-8x7B-Instruct-v0.1",

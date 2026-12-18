@@ -11,6 +11,8 @@ logger = logging.getLogger("eeg_agent.llm_factory")
 
 _PROVIDER_ALIASES = {
     "qwen": "dashscope",
+    "vertex": "vertexai",
+    "google_vertexai": "vertexai",
 }
 
 OPENAI_COMPAT_PROVIDERS: dict[str, dict[str, Any]] = {
@@ -95,6 +97,28 @@ def _resolve_role_settings(role: Optional[str]) -> dict[str, Any]:
     return resolved
 
 
+def _resolve_vertexai_settings() -> tuple[str, str]:
+    """Resolve `(project, location)` for Vertex AI ADC calls."""
+    project = (
+        os.environ.get("VERTEX_AI_PROJECT", "").strip()
+        or os.environ.get("GCP_PROJECT_ID", "").strip()
+        or os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
+    )
+    if not project:
+        raise ValueError(
+            "Missing required GCP project environment variable "
+            "('VERTEX_AI_PROJECT', 'GCP_PROJECT_ID', or 'GOOGLE_CLOUD_PROJECT') "
+            "for provider 'vertexai'."
+        )
+    location = (
+        os.environ.get("VERTEX_AI_LOCATION", "").strip()
+        or os.environ.get("GCP_REGION", "").strip()
+        or os.environ.get("GOOGLE_CLOUD_LOCATION", "").strip()
+        or str(config.get_val("vertexai_location") or "us-central1").strip()
+    )
+    return project, location
+
+
 def get_llm(
     agent_type: str = "text",
     temperature: Optional[float] = None,
@@ -103,7 +127,7 @@ def get_llm(
     """
     Factory function to instantiate the configured LLM for an agent role.
 
-    Supports `'gemini'`, `'openrouter'`, `'dashscope'` (alias `'qwen'`),
+    Supports `'gemini'`, `'vertexai'`, `'openrouter'`, `'dashscope'` (alias `'qwen'`),
     `'minimax'`, `'openai_compatible'`, and `'vllm'` (default in test mode),
     with optional per-role overrides via `agents.<role>` or `<ROLE>_LLM_*` env vars.
     """
@@ -136,8 +160,25 @@ def get_llm(
             kwargs["temperature"] = temperature
         return ChatGoogleGenerativeAI(**kwargs)
 
+    if provider == "vertexai":
+        project, location = _resolve_vertexai_settings()
+        model = (
+            role_settings.get("model")
+            or config.get_val("vertexai_model", "VERTEX_AI_MODEL")
+            or config.get_val("gemini_model", "GEMINI_MODEL")
+        )
+        kwargs = {
+            "model": model,
+            "vertexai": True,
+            "project": project,
+            "location": location,
+        }
+        if not role_settings.get("omit_temperature") and temperature is not None:
+            kwargs["temperature"] = temperature
+        return ChatGoogleGenerativeAI(**kwargs)
+
     if provider not in OPENAI_COMPAT_PROVIDERS:
-        supported = ", ".join(["gemini", *OPENAI_COMPAT_PROVIDERS.keys()])
+        supported = ", ".join(["gemini", "vertexai", *OPENAI_COMPAT_PROVIDERS.keys()])
         raise ValueError(f"Unsupported llm_provider '{provider}'. Supported providers: {supported}.")
 
     spec = OPENAI_COMPAT_PROVIDERS[provider]
@@ -186,17 +227,18 @@ def get_llm(
 
 def get_embeddings():
     """Return the embedding model, strictly decoupled from chat `llm_provider`."""
-    embedding_provider = str(
+    raw_embedding_provider = str(
         config.get_val("embedding_provider", "EMBEDDING_PROVIDER") or "vllm"
     ).strip().lower()
+    embedding_provider = _PROVIDER_ALIASES.get(raw_embedding_provider, raw_embedding_provider)
     model_name = config.get_val("embedding_model", "EMBEDDING_MODEL")
 
-    if embedding_provider != "gemini" and not config.is_testing:
+    if embedding_provider not in {"gemini", "vertexai"} and not config.is_testing:
         chroma_sqlite = os.path.join(config.PROJECT_ROOT, "chroma_data", "chroma.sqlite3")
         if os.path.exists(chroma_sqlite):
             logger.warning(
                 "embedding_provider is '%s' (%s), but an existing chroma_data store was found. "
-                "The pre-built knowledge base requires embedding_provider='gemini' "
+                "The pre-built knowledge base requires Gemini embeddings "
                 "(models/gemini-embedding-001) unless re-ingested with --force.",
                 embedding_provider,
                 model_name,
@@ -212,6 +254,15 @@ def get_embeddings():
         return GoogleGenerativeAIEmbeddings(
             model=model_name,
             google_api_key=api_key,
+        )
+    elif embedding_provider == "vertexai":
+        project, location = _resolve_vertexai_settings()
+        from langchain_google_genai import GoogleGenerativeAIEmbeddings
+        return GoogleGenerativeAIEmbeddings(
+            model=model_name,
+            vertexai=True,
+            project=project,
+            location=location,
         )
     elif embedding_provider == "local":
         import torch
@@ -246,5 +297,5 @@ def get_embeddings():
     else:
         raise ValueError(
             f"Unsupported embedding_provider '{embedding_provider}'. "
-            "Supported providers: gemini, local, vllm."
+            "Supported providers: gemini, vertexai, local, vllm."
         )

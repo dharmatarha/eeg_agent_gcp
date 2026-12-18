@@ -24,9 +24,10 @@ RUN pip3 install --no-cache-dir --upgrade pip \
 COPY src/ ./src
 COPY scripts/ ./scripts
 COPY main.py config.json ./
+COPY docker/entrypoint.backend.sh /usr/local/bin/entrypoint.backend.sh
 
 # Install package in editable mode without duplicating dependency resolution
-RUN pip3 install --no-cache-dir --no-deps -e .
+RUN pip3 install --no-cache-dir --no-deps -e . && chmod +x /usr/local/bin/entrypoint.backend.sh
 
 # Expose FastAPI port
 EXPOSE 8000
@@ -41,5 +42,6 @@ RUN mkdir -p /workspace/data /workspace/output /workspace/logs /workspace/chroma
 
 USER appuser
 
+ENTRYPOINT ["/usr/local/bin/entrypoint.backend.sh"]
 # Command to run the FastAPI app with 25s WebSocket keepalives
 CMD ["uvicorn", "src.web.server:app", "--host", "0.0.0.0", "--port", "8000", "--ws-ping-interval", "25", "--ws-ping-timeout", "25"]

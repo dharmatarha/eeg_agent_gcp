@@ -8,12 +8,14 @@
 
 | Key | Type | Default (`config.json`) | Description |
 | :--- | :--- | :--- | :--- |
-| `llm_provider` | `string` | `"gemini"` | Choices: `"gemini"`, `"vertexai"` *(planned)*, `"openrouter"`, `"dashscope"` (`"qwen"`), `"minimax"`, `"openai_compatible"`, or `"vllm"`. |
+| `llm_provider` | `string` | `"gemini"` | Choices: `"gemini"`, `"vertexai"` (aliases `"vertex"`, `"google_vertexai"`), `"openrouter"`, `"dashscope"` (`"qwen"`), `"minimax"`, `"openai_compatible"`, or `"vllm"`. |
 | `gemini_model` | `string` | `"gemini-3.5-flash"` | Default Gemini model when `llm_provider == "gemini"`. |
+| `vertexai_model` | `string` | `"gemini-2.5-flash"` | Default model when `llm_provider == "vertexai"` (overridden by `VERTEX_AI_MODEL` or `agents.<role>.model`). |
+| `vertexai_location` | `string` | `"us-central1"` | Default Vertex AI region (overridden by `VERTEX_AI_LOCATION`, `GCP_REGION`, or `GOOGLE_CLOUD_LOCATION`). |
 | `openrouter_model` | `string` | `"qwen/qwen4-max"` | Default OpenRouter model (`"qwen/qwen4-max"`, `"minimax/minimax-m4"`, etc.). |
 | `dashscope_model` | `string` | `"qwen4-max"` | Default Alibaba Cloud DashScope model. |
 | `minimax_model` | `string` | `"MiniMax-M4"` | Default MiniMax OpenAI-compatible model. |
-| `embedding_provider` | `string` | `"gemini"` | Choices: `"gemini"`, `"local"`, or `"vllm"`. Kept strictly decoupled from `llm_provider`. |
+| `embedding_provider` | `string` | `"gemini"` | Choices: `"gemini"`, `"vertexai"`, `"local"`, or `"vllm"`. Kept strictly decoupled from `llm_provider`. |
 | `embedding_model` | `string` | `"models/gemini-embedding-001"` | Embedding model identifier used for ChromaDB RAG queries and ingestion. |
 | `retrieval.methods_k` | `int` | `5` | Number of scientific paper chunks retrieved for the Planner. |
 | `retrieval.api_k` | `int` | `3` | Number of MNE API documentation chunks retrieved for Executor debugging. |
@@ -53,7 +55,8 @@ Cloud deployment enforces a strict **two-tier trust boundary**:
 | `GCS_OUTPUT_BUCKET` | Control Plane | Cloud Run Env | Regional GCS bucket storing `output/{run_id}/` reports, scripts, and `plot_*.png` artifacts. |
 | `CHROMA_DATA_DIR` | Control Plane | Cloud Run Env | Writable directory for embedded ChromaDB (`/tmp/chroma_data` on Cloud Run, `./chroma_data` locally). |
 | `SANDBOX_PROBE_ON_PLAN` | Control Plane | Cloud Run Env | Must be `false` in GCP so Phase 1 planning runs with `$0` VM uptime. |
-| `GOOGLE_API_KEY` | Control Plane Only | Secret Manager (`eeg-google-api-key`) | Gemini LLM and **required** `models/gemini-embedding-001` API key. |
+| `GOOGLE_API_KEY` | Control Plane Only | Secret Manager (`eeg-google-api-key`) | Gemini AI Studio LLM & `models/gemini-embedding-001` API key (optional if both chat & embeddings use `vertexai` with ADC). |
+| `VERTEX_AI_PROJECT` / `VERTEX_AI_LOCATION` / `VERTEX_AI_MODEL` | Control Plane | Cloud Run Env | Optional Vertex AI overrides when `llm_provider` or `embedding_provider` is `vertexai` (falls back to `GCP_PROJECT_ID` and `GCP_REGION`/`us-central1` via ADC). |
 | `OPENROUTER_API_KEY` / `DASHSCOPE_API_KEY` / `MINIMAX_API_KEY` | Control Plane Only | Secret Manager (optional) | Optional alternative LLM provider keys. |
 | `ADMIN_API_KEY` | Control Plane Only | Secret Manager (`eeg-admin-api-key`) | Optional shared secret requiring `X-Admin-Key` on destructive routes (`DELETE /api/runs/{run_id}`). |
 | `IAP_ADMIN_EMAILS` | Control Plane Only | Cloud Run Env | Comma-separated allowlist of authenticated `X-Goog-Authenticated-User-Email` accounts permitted admin actions. |

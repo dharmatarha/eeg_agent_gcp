@@ -843,6 +843,7 @@ def _sanitize_run_memory_preview(
     return {
         "run_id": resolved_id,
         "name": (run_record or {}).get("name") or memory.get("name"),
+        "created_by": (run_record or {}).get("created_by") or memory.get("created_by"),
         "timestamp": (run_record or {}).get("timestamp") or memory.get("timestamp"),
         "data_path": memory.get("data_path") or (run_record or {}).get("data_path"),
         "status": (run_record or {}).get("status") or "completed",
@@ -919,6 +920,12 @@ def _extract_metadata(data_path: str, container_data_path: str) -> tuple[str, bo
 # ---------------------------------------------------------------------------
 # REST Endpoints
 # ---------------------------------------------------------------------------
+
+
+@app.get("/healthz")
+async def healthz():
+    """Lightweight Cloud Run startup/liveness probe (zero external I/O)."""
+    return JSONResponse(content={"status": "ok"})
 
 
 @app.get("/api/data/browse")

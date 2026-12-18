@@ -2524,4 +2524,39 @@ def test_get_run_state_active_prefers_iter_streamed_plots(client):
         cb.loop.close()
 
 
+def test_healthz_returns_ok(client):
+    resp = client.get("/healthz")
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok"}
+
+
+def test_get_run_memory_includes_created_by(client):
+    import json
+    import os
+    import src.web.server as srv
+    from src.web.db import insert_run
+
+    run_id = "run_mem_creator_check"
+    insert_run(
+        srv._get_db_target(),
+        run_id,
+        "2026-12-18T10:00:00",
+        "Check creator field",
+        "completed",
+        True,
+        "/mnt/data/sample.fif",
+        created_by="alice@example.org",
+    )
+    run_dir = os.path.join(srv.OUTPUT_DIR, run_id)
+    os.makedirs(run_dir, exist_ok=True)
+    with open(os.path.join(run_dir, "run_memory.json"), "w", encoding="utf-8") as f:
+        json.dump({"run_id": run_id, "summary": "Done", "methodology": {"paradigm": "spectral"}}, f)
+
+    resp = client.get(f"/api/runs/{run_id}/memory")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["created_by"] == "alice@example.org"
+    assert body["methodology"]["paradigm"] == "spectral"
+
+
 

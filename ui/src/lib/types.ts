@@ -200,6 +200,7 @@ export interface MethodologySummary {
 export interface RunMemoryPreview {
   run_id: string;
   name?: string | null;
+  created_by?: string | null;
   timestamp?: string | null;
   data_path?: string | null;
   status?: string;

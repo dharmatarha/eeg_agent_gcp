@@ -1,0 +1,54 @@
+substitutions:
+  _REGION: europe-west4
+  _AR_REPO: eeg-agent
+  _IMAGE_TAG: latest
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+steps:
+  - name: "gcr.io/cloud-builders/docker"
+    id: "build-ingress"
+    args:
+      - "build"
+      - "-t"
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/ingress:${_IMAGE_TAG}"
+      - "docker/ingress"
+
+  - name: "gcr.io/cloud-builders/docker"
+    id: "build-frontend"
+    args:
+      - "build"
+      - "--build-arg"
+      - "NEXT_PUBLIC_API_URL=/"
+      - "-t"
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/frontend:${_IMAGE_TAG}"
+      - "-f"
+      - "ui/Dockerfile"
+      - "ui"
+
+  - name: "gcr.io/cloud-builders/docker"
+    id: "build-backend"
+    args:
+      - "build"
+      - "-t"
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/backend:${_IMAGE_TAG}"
+      - "-f"
+      - "docker/Dockerfile.backend"
+      - "."
+
+  - name: "gcr.io/cloud-builders/docker"
+    id: "build-sandbox"
+    args:
+      - "build"
+      - "-t"
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/sandbox:${_IMAGE_TAG}"
+      - "-f"
+      - "docker/Dockerfile.sandbox"
+      - "docker"
+
+images:
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/ingress:${_IMAGE_TAG}"
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/frontend:${_IMAGE_TAG}"
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/backend:${_IMAGE_TAG}"
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/sandbox:${_IMAGE_TAG}"

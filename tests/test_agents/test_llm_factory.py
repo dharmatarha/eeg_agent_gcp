@@ -172,3 +172,87 @@ def test_importing_llm_factory_does_not_eagerly_import_torch():
         check=False,
     )
     assert proc.returncode == 0, f"torch imported eagerly: {proc.stderr}"
+
+
+def test_get_llm_vertexai_and_alias_with_adc_project(monkeypatch):
+    import google.auth.credentials as gac
+
+    monkeypatch.setenv("LLM_PROVIDER", "vertex")
+    monkeypatch.setenv("GCP_PROJECT_ID", "my-eeg-project")
+    monkeypatch.setenv("VERTEX_AI_LOCATION", "europe-west4")
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    captured: dict = {}
+
+    class FakeChatGemini:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+            self.model = kwargs.get("model")
+
+    monkeypatch.setattr("src.agents.llm_factory.ChatGoogleGenerativeAI", FakeChatGemini)
+    llm = get_llm(role="planner", temperature=0.1)
+    assert llm.model == "gemini-2.5-flash"
+    assert captured["vertexai"] is True
+    assert captured["project"] == "my-eeg-project"
+    assert captured["location"] == "europe-west4"
+    assert captured["temperature"] == 0.1
+    assert "google_api_key" not in captured
+
+    # Verify real langchain_google_genai instantiation accepts these kwargs offline
+    real_llm = ChatGoogleGenerativeAI(
+        model="gemini-2.5-flash",
+        vertexai=True,
+        project="my-eeg-project",
+        location="europe-west4",
+        credentials=gac.AnonymousCredentials(),
+        temperature=0.0,
+    )
+    assert real_llm.vertexai is True
+    assert real_llm.project == "my-eeg-project"
+
+
+def test_get_llm_vertexai_missing_project_raises(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "vertexai")
+    for var in ("VERTEX_AI_PROJECT", "GCP_PROJECT_ID", "GOOGLE_CLOUD_PROJECT"):
+        monkeypatch.delenv(var, raising=False)
+    with pytest.raises(ValueError, match="VERTEX_AI_PROJECT"):
+        get_llm()
+
+
+def test_get_embeddings_vertexai_and_missing_project(monkeypatch):
+    import google.auth.credentials as gac
+
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "google_vertexai")
+    monkeypatch.setenv("EMBEDDING_MODEL", "models/gemini-embedding-001")
+    monkeypatch.setenv("VERTEX_AI_PROJECT", "my-emb-proj")
+    monkeypatch.setenv("GCP_REGION", "europe-west1")
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    captured: dict = {}
+
+    class FakeVertexEmbeddings:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    with patch("langchain_google_genai.GoogleGenerativeAIEmbeddings", FakeVertexEmbeddings):
+        get_embeddings()
+
+    assert captured["vertexai"] is True
+    assert captured["project"] == "my-emb-proj"
+    assert captured["location"] == "europe-west1"
+    assert captured["model"] == "models/gemini-embedding-001"
+
+    real_emb = GoogleGenerativeAIEmbeddings(
+        model="models/gemini-embedding-001",
+        vertexai=True,
+        project="my-emb-proj",
+        location="europe-west1",
+        credentials=gac.AnonymousCredentials(),
+    )
+    assert real_emb.vertexai is True
+
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "vertexai")
+    for var in ("VERTEX_AI_PROJECT", "GCP_PROJECT_ID", "GOOGLE_CLOUD_PROJECT"):
+        monkeypatch.delenv(var, raising=False)
+    with pytest.raises(ValueError, match="VERTEX_AI_PROJECT"):
+        get_embeddings()

@@ -461,9 +461,9 @@ ${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/frontend:latest
 ${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/backend:latest
 ```
 
-### 8.1 Reference `service.yaml` (Knative Multi-Container Manifest)
+### 8.1 Multi-Container Manifest (`deploy/service.yaml`, `deploy/cloudbuild.yaml`, `deploy/render_and_deploy.sh`)
 
-Substitute your concrete `PROJECT_ID`, `REGION`, `SQL_CONN_NAME`, `BUCKET_NAME`, and `VM_PRIVATE_IP` values into `deploy/service.yaml` before deploying:
+The repository includes `docker/ingress/` (unprivileged Nginx `:8080` proxy), `deploy/cloudbuild.yaml` (Cloud Build image build + push), `deploy/service.yaml` (Knative multi-container manifest), and `deploy/render_and_deploy.sh` (env validation + `envsubst` rendering + `--dry-run`). Below is the reference manifest structure; substitute your concrete `PROJECT_ID`, `REGION`, `SQL_CONN_NAME`, `BUCKET_NAME`, and `VM_PRIVATE_IP` values when rendering:
 
 ```yaml
 apiVersion: serving.knative.dev/v1
@@ -610,12 +610,14 @@ spec:
               memory: "3Gi"
 ```
 
-Deploy the manifest (explicitly listing variables so `envsubst` leaves unrelated `$` expressions untouched):
+Deploy (or validate locally with `--dry-run` before pushing):
 
 ```bash
-envsubst '${PROJECT_ID} ${REGION} ${ZONE} ${SQL_CONN_NAME} ${VPC_NAME} ${CLOUDRUN_SUBNET} ${CONTROL_PLANE_EMAIL} ${BUCKET_NAME} ${AR_REPO} ${VM_NAME} ${VM_PRIVATE_IP} ${DEV_USER_EMAIL}' \
-  < deploy/service.yaml > /tmp/service.rendered.yaml
-gcloud run services replace /tmp/service.rendered.yaml --region="${REGION}"
+# Dry-run render & placeholder check
+./deploy/render_and_deploy.sh --dry-run --output /tmp/service.rendered.yaml
+
+# Deploy to Cloud Run
+./deploy/render_and_deploy.sh
 ```
 
 ### 8.2 Enable Direct Cloud IAP on Cloud Run
