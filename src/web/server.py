@@ -531,6 +531,7 @@ class RunPhase(str, Enum):
     AWAITING_HITL = "awaiting_hitl"
     EXECUTING = "executor"
     REVIEWING = "critic"
+    FINALIZING = "finalizing"
     COMPLETED = "completed"
     FAILED = "failed"
 
@@ -1639,13 +1640,16 @@ async def run_execution_loop(run_id: str):
                     return
 
         # --- Phase 4: Finalize ---
+        run["phase"] = RunPhase.FINALIZING
+        await asyncio.to_thread(update_run_status, db_target, run_id, RunPhase.FINALIZING.value)
+
         if vm_controller is not None and staged_vm_ip is not None:
             await asyncio.to_thread(_cleanup_sandbox_kernel, False)
             kernel_cleaned = True
             await broadcast_event(
                 {
                     "type": "status",
-                    "phase": "completed",
+                    "phase": RunPhase.FINALIZING.value,
                     "message": "Staging sandbox outputs back to Cloud Storage...",
                 }
             )
@@ -1661,12 +1665,10 @@ async def run_execution_loop(run_id: str):
             )
             staged_out = True
 
-        run["phase"] = RunPhase.COMPLETED
-        await asyncio.to_thread(update_run_status, db_target, run_id, RunPhase.COMPLETED.value)
         await broadcast_event(
             {
                 "type": "status",
-                "phase": "completed",
+                "phase": RunPhase.FINALIZING.value,
                 "message": "Generating output artifacts...",
             }
         )
@@ -1683,13 +1685,6 @@ async def run_execution_loop(run_id: str):
             artifact_store=artifact_store,
         )
         await asyncio.to_thread(prune_intermediate_checkpoints, db_target, run_id)
-        await asyncio.to_thread(
-            update_run_status,
-            db_target,
-            run_id,
-            RunPhase.COMPLETED.value,
-            is_approved=result.get("is_approved"),
-        )
         if result.get("reference_run_id") or result.get("reference_run_ids"):
             await asyncio.to_thread(
                 update_run_reference_lineage,
@@ -1704,6 +1699,15 @@ async def run_execution_loop(run_id: str):
         run["summary"] = result.get("summary")
         if result.get("summary"):
             await asyncio.to_thread(update_run_summary, db_target, run_id, result["summary"])
+
+        run["phase"] = RunPhase.COMPLETED
+        await asyncio.to_thread(
+            update_run_status,
+            db_target,
+            run_id,
+            RunPhase.COMPLETED.value,
+            is_approved=result.get("is_approved"),
+        )
 
         await broadcast_event(
             {

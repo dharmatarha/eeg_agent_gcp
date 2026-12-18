@@ -489,7 +489,9 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
 
       switch (event.type) {
         case "status":
-          setPhase(event.phase);
+          if (event.phase !== "completed" && event.phase !== "failed") {
+            setPhase(event.phase);
+          }
           addOrUpdateMessage({
             id,
             role: "assistant",
