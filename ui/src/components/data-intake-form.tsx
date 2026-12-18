@@ -352,7 +352,12 @@ export function DataIntakeForm() {
         setGcsUploadEnabled(Boolean(browseResult.gcs_upload_enabled));
         setRuns(runList);
         if (refParam) {
-          setReferenceRuns([refParam]);
+          const matchedRef = runList.find(
+            (r) =>
+              r.run_id === refParam ||
+              (r.name && r.name.toLowerCase() === refParam.toLowerCase())
+          );
+          setReferenceRuns([matchedRef ? matchedRef.run_id : refParam]);
         }
       } catch (e) {
         setError(`Failed to connect to server: ${e}`);
@@ -995,6 +1000,12 @@ export function DataIntakeForm() {
                     <p className="text-[11px] text-slate-300 leading-relaxed">
                       {refPreview.summary}
                     </p>
+                  )}
+                  {refPreview?.data_path && (
+                    <div className="text-[10px] text-slate-400 truncate">
+                      Source dataset:{" "}
+                      <code className="font-mono text-slate-300">{refPreview.data_path}</code>
+                    </div>
                   )}
                   {buildMethodologyPills(refPreview).length > 0 && (
                     <div className="flex flex-wrap gap-1.5">

@@ -24,6 +24,8 @@ def test_inspect_run_sqlite_list_and_inspect(tmp_path, capsys):
         name="alpha-run",
         summary="Alpha PSD succeeded.",
         created_by="alice@lab.org",
+        is_template=True,
+        reference_run_id="run_parent_1",
     )
 
     conn = sqlite3.connect(db_path)
@@ -69,6 +71,8 @@ def test_inspect_run_sqlite_list_and_inspect(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "alpha-run" in out
     assert "alice@lab.org" in out
+    assert "TEMPLATE: Yes" in out
+    assert "run_parent_1" in out
     assert "Compute alpha power" in out
     assert "APPROVED" in out
 

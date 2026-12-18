@@ -537,6 +537,9 @@ def test_postgres_adapter_queries_and_error_handling(monkeypatch):
 
     init_db(pg_dsn)
     assert any("ADD COLUMN IF NOT EXISTS created_by TEXT" in sql for sql, _ in executed)
+    assert any("ADD COLUMN IF NOT EXISTS reference_run_id TEXT" in sql for sql, _ in executed)
+    assert any("ADD COLUMN IF NOT EXISTS reference_run_ids TEXT" in sql for sql, _ in executed)
+    assert any("ADD COLUMN IF NOT EXISTS is_template INTEGER NOT NULL DEFAULT 0" in sql for sql, _ in executed)
 
     executed.clear()
     insert_run(
@@ -545,9 +548,17 @@ def test_postgres_adapter_queries_and_error_handling(monkeypatch):
     )
     assert any("ON CONFLICT (run_id) DO UPDATE" in sql and "%s" in sql for sql, _ in executed)
 
-    rows = search_runs(pg_dsn, created_by="alice@lab.org")
+    rows = search_runs(pg_dsn, created_by="alice@lab.org", templates_only=True)
     assert len(rows) == 1
     assert rows[0]["created_by"] == "alice@lab.org"
+    assert any("is_template = 1" in sql for sql, _ in executed)
+
+    from src.web.db import update_run_reference_lineage, update_run_template
+
+    assert update_run_template(pg_dsn, "run_pg_1", True) is True
+    assert any("UPDATE runs_index SET is_template = %s WHERE run_id = %s" in sql for sql, _ in executed)
+    assert update_run_reference_lineage(pg_dsn, "run_pg_1", "run_parent_1", ["run_parent_1", "run_parent_2"]) is True
+    assert any("UPDATE runs_index SET reference_run_id = %s, reference_run_ids = %s WHERE run_id = %s" in sql for sql, _ in executed)
 
     executed.clear()
     pruned = prune_intermediate_checkpoints(pg_dsn, "run_pg_1")

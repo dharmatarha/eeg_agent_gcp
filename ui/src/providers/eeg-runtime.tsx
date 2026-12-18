@@ -48,6 +48,7 @@ interface EegSessionContext {
   referenceRunId: string | null;
   referenceRunIds: string[];
   referenceRunName: string | null;
+  referenceRunNames: Record<string, string>;
   reuseMode: ReuseMode;
   planRejected: boolean;
   setRunName: (name: string | null) => void;
@@ -80,6 +81,7 @@ const SessionCtx = createContext<EegSessionContext>({
   referenceRunId: null,
   referenceRunIds: [],
   referenceRunName: null,
+  referenceRunNames: {},
   reuseMode: "adapt_to_dataset",
   planRejected: false,
   setRunName: () => {},
@@ -263,6 +265,7 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
   const [referenceRunId, setReferenceRunId] = useState<string | null>(null);
   const [referenceRunIds, setReferenceRunIds] = useState<string[]>([]);
   const [referenceRunName, setReferenceRunName] = useState<string | null>(null);
+  const [referenceRunNames, setReferenceRunNames] = useState<Record<string, string>>({});
   const [reuseMode, setReuseMode] = useState<ReuseMode>("adapt_to_dataset");
   const [planRejected, setPlanRejected] = useState(false);
   const [isConnected, setIsConnected] = useState(false);
@@ -430,6 +433,7 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
     setReferenceRunId(hydratedRefId ?? hydratedRefIds[0] ?? null);
     setReferenceRunIds(hydratedRefIds);
     setReferenceRunName(runState.reference_run_name ?? null);
+    setReferenceRunNames(runState.reference_run_names ?? {});
     const rawReuseMode =
       runState.reuse_mode ??
       (typeof memoryObj?.reuse_mode === "string" ? memoryObj.reuse_mode : undefined);
@@ -809,6 +813,7 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
       setReferenceRunId(null);
       setReferenceRunIds([]);
       setReferenceRunName(null);
+      setReferenceRunNames({});
       setReuseMode("adapt_to_dataset");
       setPhase(null);
       setMessages([]);
@@ -1030,6 +1035,7 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
     referenceRunId,
     referenceRunIds,
     referenceRunName,
+    referenceRunNames,
     reuseMode,
     planRejected,
     setRunName,

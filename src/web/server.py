@@ -804,10 +804,23 @@ def _resolve_reference_run_name(
     return None
 
 
+def _resolve_reference_run_names(
+    db_target: str, store: RunArtifactStore, ref_ids: list[str]
+) -> dict[str, str]:
+    """Resolve `{run_id: display_name}` map for any referenced runs that have a name."""
+    names: dict[str, str] = {}
+    for rid in ref_ids:
+        if rid and rid not in names:
+            resolved = _resolve_reference_run_name(db_target, store, rid)
+            if resolved:
+                names[rid] = resolved
+    return names
+
+
 def _sanitize_run_memory_preview(
     resolved_id: str, memory: dict, run_record: Optional[dict] = None
 ) -> dict:
-    """Return UI-safe structured methodology preview from `run_memory.json` (no raw_metadata)."""
+    """Return UI-safe structured methodology preview from `run_memory.json` / `runs_index` (no raw_metadata)."""
     raw_ref_ids = memory.get("reference_run_ids")
     ref_ids = [str(x).strip() for x in raw_ref_ids if str(x).strip()] if isinstance(raw_ref_ids, list) else []
     primary_ref = memory.get("reference_run_id") or (ref_ids[0] if ref_ids else None)
@@ -817,15 +830,27 @@ def _sanitize_run_memory_preview(
         ref_ids = list(run_record.get("reference_run_ids") or [])
         primary_ref = run_record.get("reference_run_id") or (ref_ids[0] if ref_ids else None)
 
+    is_approved = (run_record or {}).get("is_approved")
+    if is_approved is None:
+        is_approved = memory.get("is_approved")
+    directive_text = memory.get("user_directive") or (run_record or {}).get("directive")
+    is_template = (
+        bool(run_record.get("is_template"))
+        if run_record is not None
+        else bool(memory.get("is_template", False))
+    )
+
     return {
         "run_id": resolved_id,
         "name": (run_record or {}).get("name") or memory.get("name"),
         "timestamp": (run_record or {}).get("timestamp") or memory.get("timestamp"),
-        "summary": (run_record or {}).get("summary") or memory.get("summary"),
-        "user_directive": memory.get("user_directive") or (run_record or {}).get("directive"),
         "data_path": memory.get("data_path") or (run_record or {}).get("data_path"),
-        "is_approved": memory.get("is_approved", (run_record or {}).get("is_approved")),
-        "is_template": bool((run_record or {}).get("is_template", memory.get("is_template", False))),
+        "status": (run_record or {}).get("status") or "completed",
+        "is_approved": is_approved,
+        "is_template": is_template,
+        "summary": (run_record or {}).get("summary") or memory.get("summary"),
+        "directive": directive_text,
+        "user_directive": directive_text,
         "reuse_mode": memory.get("reuse_mode") or "adapt_to_dataset",
         "reference_run_id": primary_ref,
         "reference_run_ids": ref_ids,
@@ -2045,17 +2070,22 @@ async def get_run_memory_preview(run_id: str):
     store = _get_artifact_store()
 
     def _read_preview() -> Optional[dict]:
-        if not store.exists(resolved_id, "run_memory.json"):
-            return None
-        memory = json.loads(store.read_text(resolved_id, "run_memory.json"))
-        if not isinstance(memory, dict):
-            return None
+        memory: dict[str, Any] = {}
+        try:
+            if store.exists(resolved_id, "run_memory.json"):
+                loaded = json.loads(store.read_text(resolved_id, "run_memory.json"))
+                if isinstance(loaded, dict):
+                    memory = loaded
+        except Exception as e:
+            logger.warning("Failed to read run_memory.json for %s: %s", resolved_id, e)
         run_record = get_run_by_id(db_target, resolved_id)
+        if not memory and not run_record:
+            return None
         return _sanitize_run_memory_preview(resolved_id, memory, run_record=run_record)
 
     payload = await asyncio.to_thread(_read_preview)
     if payload is None:
-        raise HTTPException(status_code=404, detail=f"Run '{run_id}' has no run_memory.json.")
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' memory not found.")
     return JSONResponse(content=payload)
 
 
@@ -2213,8 +2243,12 @@ def _hydrate_non_active_run_state(
             primary_ref_id = run_record.get("reference_run_id") or (ref_ids[0] if ref_ids else None)
         if not ref_ids and isinstance(state_values, dict):
             pass
-        ref_name = _resolve_reference_run_name(db_target, store, primary_ref_id)
-        is_template = bool((run_record or {}).get("is_template", memory.get("is_template", False)))
+        ref_names = _resolve_reference_run_names(db_target, store, ref_ids)
+        is_template = (
+            bool(run_record.get("is_template"))
+            if run_record is not None
+            else bool(memory.get("is_template", False))
+        )
 
         return {
             "run_id": resolved_id,
@@ -2226,7 +2260,8 @@ def _hydrate_non_active_run_state(
             "is_template": is_template,
             "reference_run_id": primary_ref_id,
             "reference_run_ids": ref_ids,
-            "reference_run_name": ref_name,
+            "reference_run_name": ref_names.get(primary_ref_id) if primary_ref_id else None,
+            "reference_run_names": ref_names,
             "reuse_mode": memory.get("reuse_mode") or state_values.get("reuse_mode") or "adapt_to_dataset",
             "memory": memory,
             "state": state_values,
@@ -2294,7 +2329,7 @@ def _hydrate_non_active_run_state(
         )
         failed_ref_ids = list(run_record.get("reference_run_ids") or [])
         failed_primary_ref = run_record.get("reference_run_id") or (failed_ref_ids[0] if failed_ref_ids else None)
-        failed_ref_name = _resolve_reference_run_name(db_target, store, failed_primary_ref)
+        failed_ref_names = _resolve_reference_run_names(db_target, store, failed_ref_ids)
 
         return {
             "run_id": resolved_id,
@@ -2306,7 +2341,8 @@ def _hydrate_non_active_run_state(
             "is_template": bool(run_record.get("is_template", False)),
             "reference_run_id": failed_primary_ref,
             "reference_run_ids": failed_ref_ids,
-            "reference_run_name": failed_ref_name,
+            "reference_run_name": failed_ref_names.get(failed_primary_ref) if failed_primary_ref else None,
+            "reference_run_names": failed_ref_names,
             "reuse_mode": state_values.get("reuse_mode") or "adapt_to_dataset",
             "state": state_values,
             "interrupted": interrupted,
@@ -2332,7 +2368,7 @@ async def get_run_state(run_id: str):
         if primary_ref_id and primary_ref_id not in ref_ids:
             ref_ids = [primary_ref_id, *ref_ids]
         store = _get_artifact_store()
-        ref_name = await asyncio.to_thread(_resolve_reference_run_name, db_target, store, primary_ref_id)
+        ref_names = await asyncio.to_thread(_resolve_reference_run_names, db_target, store, ref_ids) if ref_ids else {}
         result = {
             "run_id": resolved_id,
             "name": active_run.get("name"),
@@ -2343,7 +2379,8 @@ async def get_run_state(run_id: str):
             "is_template": bool(active_run.get("is_template", False)),
             "reference_run_id": primary_ref_id,
             "reference_run_ids": ref_ids,
-            "reference_run_name": ref_name,
+            "reference_run_name": ref_names.get(primary_ref_id) if primary_ref_id else None,
+            "reference_run_names": ref_names,
             "reuse_mode": active_run.get("reuse_mode") or "adapt_to_dataset",
             "state": {
                 "user_directive": active_run.get("directive", ""),
@@ -2371,9 +2408,14 @@ async def get_run_state(run_id: str):
         if cb is not None:
             if len(cb.streamed_code_blocks) > len(result["state"].get("executed_code_blocks") or []):
                 result["state"]["executed_code_blocks"] = list(cb.streamed_code_blocks)
-            if len(cb.streamed_plots) > len(result["state"].get("generated_plots") or []):
+            active_plots = list(cb.iter_streamed_plots) if cb.iter_streamed_plots else list(cb.streamed_plots)
+            if cb.iter_streamed_plots:
                 result["state"]["generated_plots"] = _normalize_state_plots_for_api(
-                    resolved_id, list(cb.streamed_plots)
+                    resolved_id, active_plots
+                )
+            elif len(active_plots) > len(result["state"].get("generated_plots") or []):
+                result["state"]["generated_plots"] = _normalize_state_plots_for_api(
+                    resolved_id, active_plots
                 )
         return JSONResponse(content=result)
 

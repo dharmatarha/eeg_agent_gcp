@@ -17,6 +17,7 @@ Usage:
 """
 
 import argparse
+import json
 import os
 import sys
 
@@ -66,9 +67,12 @@ def print_runs_list(db_target: str, thread_ids: list[str], saver) -> None:
             if len(directive) > 60:
                 directive = directive[:57] + "..."
         name_suffix = f" ({run_meta['name']})" if run_meta.get("name") else ""
-        print(f"[{idx + 1}] Thread: {tid}{name_suffix}")
+        tpl_badge = " [TEMPLATE]" if run_meta.get("is_template") else ""
+        print(f"[{idx + 1}] Thread: {tid}{name_suffix}{tpl_badge}")
         if run_meta.get("created_by"):
             print(f"    Created By: {run_meta['created_by']}")
+        if run_meta.get("reference_run_ids"):
+            print(f"    Derived from: {', '.join(run_meta['reference_run_ids'])}")
         print(f"    Directive: {directive}")
         if run_meta.get("summary"):
             print(f"    Summary: {run_meta['summary']}")
@@ -100,10 +104,35 @@ def inspect_thread(
         print(f"         NAME: {run_meta['name']}")
     if run_meta.get("created_by"):
         print(f"         CREATED BY: {run_meta['created_by']}")
+    if run_meta.get("is_template"):
+        print("         TEMPLATE: Yes")
     print("=" * 60)
     if run_meta.get("summary"):
         print(f"\n* Summary:")
         print(f"  {run_meta['summary']}")
+    if run_meta.get("reference_run_ids"):
+        print(f"\n* Derived From:")
+        print(f"  {', '.join(run_meta['reference_run_ids'])}")
+    if channel_values.get("reuse_mode"):
+        print(f"\n* Reuse Mode:")
+        print(f"  {channel_values['reuse_mode']}")
+    try:
+        from src.web.storage import get_artifact_store
+
+        store = get_artifact_store(os.path.join(_PROJECT_ROOT, "output"))
+        if store.exists(thread_id, "run_memory.json"):
+            mem_data = json.loads(store.read_text(thread_id, "run_memory.json"))
+            if isinstance(mem_data, dict) and isinstance(mem_data.get("methodology"), dict):
+                meth = mem_data["methodology"]
+                print("\n* Methodology:")
+                print(
+                    f"  paradigm={meth.get('paradigm')}, "
+                    f"bandpass={meth.get('preprocessing', {}).get('bandpass_hz')}, "
+                    f"spectral={meth.get('spectral', {}).get('method')}, "
+                    f"connectivity={meth.get('connectivity', {}).get('method')}"
+                )
+    except Exception:
+        pass
 
     print(f"\n* User Directive:")
     print(f"  {channel_values.get('user_directive', 'N/A')}")

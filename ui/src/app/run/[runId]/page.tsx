@@ -74,6 +74,7 @@ function SessionContent() {
     referenceRunId,
     referenceRunIds,
     referenceRunName,
+    referenceRunNames,
     reuseMode,
     setRunName,
     setRunSummary,
@@ -378,7 +379,11 @@ function SessionContent() {
               {codeBlocks.length > 0 && (
                 <span className={`text-[10px] px-1.5 py-0.5 rounded font-mono font-bold leading-none ${
                   codeBlocks.some(b => b.metadata?.error)
-                    ? "bg-red-500/20 text-red-400 border border-red-500/30 animate-pulse"
+                    ? !isFinished
+                      ? "bg-red-500/20 text-red-400 border border-red-500/30 animate-pulse"
+                      : phase === "completed"
+                        ? "bg-amber-500/20 text-amber-300 border border-amber-500/30"
+                        : "bg-red-500/20 text-red-400 border border-red-500/30"
                     : "bg-purple-500/20 text-purple-400 border border-purple-500/10"
                 }`}>
                   {codeBlocks.length}
@@ -451,6 +456,7 @@ function SessionContent() {
                 referenceRunId={referenceRunId}
                 referenceRunIds={referenceRunIds}
                 referenceRunName={referenceRunName}
+                referenceRunNames={referenceRunNames}
                 reuseMode={reuseMode}
                 onSummaryUpdated={(newSummary) => setRunSummary(newSummary)}
                 onTemplateUpdated={(nextTpl) => {
@@ -513,7 +519,11 @@ function SessionContent() {
               {plots.length === 0 ? (
                 <div className="flex flex-col items-center justify-center h-64 text-slate-500 text-sm space-y-3">
                   <span className="text-3xl">📊</span>
-                  <p>No plots generated yet...</p>
+                  <p>
+                    {isFinished
+                      ? "No plots were generated for this run."
+                      : "No plots generated yet..."}
+                  </p>
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">

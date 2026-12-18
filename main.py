@@ -151,11 +151,13 @@ def main():
 
     ref_input = input("\nEnter a previous Run ID or Run Name to reference (optional, press ENTER to skip): ").strip()
     reference_run_memory = None
+    initial_ref_id = None
     if ref_input:
         try:
             ref_run_id, reference_run_memory = _load_cli_reference_memory(
                 db_path, ref_input, artifact_store
             )
+            initial_ref_id = str((reference_run_memory or {}).get("thread_id") or ref_run_id).strip()
             logger.info("Loaded reference memory for run %s", ref_run_id)
             print(f"Successfully loaded memory from reference run: {ref_run_id}")
         except ValueError as e:
@@ -240,6 +242,8 @@ def main():
                 data_path=container_data_path,
                 name=run_name,
                 failure_reason="plan_rejected",
+                reference_run_id=initial_ref_id,
+                reference_run_ids=[initial_ref_id] if initial_ref_id else None,
             )
             final_recorded = True
             return
@@ -303,6 +307,8 @@ def main():
         )
 
         final_state_values = app.get_state(config).values
+        final_ref_id = result.get("reference_run_id") or initial_ref_id
+        final_ref_ids = result.get("reference_run_ids") or ([initial_ref_id] if initial_ref_id else None)
         insert_run(
             db_path=db_path,
             run_id=thread_id,
@@ -313,6 +319,8 @@ def main():
             data_path=container_data_path,
             name=run_name,
             summary=result.get("summary"),
+            reference_run_id=final_ref_id,
+            reference_run_ids=final_ref_ids,
         )
         final_recorded = True
         prune_intermediate_checkpoints(db_path, thread_id)
@@ -337,6 +345,8 @@ def main():
                     data_path=container_data_path,
                     name=run_name,
                     failure_reason=f"error: {e}",
+                    reference_run_id=initial_ref_id,
+                    reference_run_ids=[initial_ref_id] if initial_ref_id else None,
                 )
             except Exception:
                 pass

@@ -2425,9 +2425,22 @@ def test_multi_ref_create_template_patch_and_memory_preview_endpoint(client, out
     mem_data = mem_resp.json()
     assert mem_data["run_id"] == "run_ref_a"
     assert mem_data["is_template"] is True
+    assert mem_data["status"] == "completed"
+    assert mem_data["directive"] == "Dir 1"
     assert mem_data["methodology"] == {"paradigm": "spectral"}
     assert "raw_metadata" not in mem_data
     assert client.get("/api/runs/missing_xyz/memory").status_code == 404
+
+    # DB-indexed run without run_memory.json still serves fallback preview and honors DB unpin
+    insert_run(db_target, "run_no_mem", "2026-12-16T08:05:00", "Fallback dir", "failed", False, "/mnt/data/b.fif")
+    fb_resp = client.get("/api/runs/run_no_mem/memory")
+    assert fb_resp.status_code == 200
+    assert fb_resp.json()["directive"] == "Fallback dir"
+    assert fb_resp.json()["status"] == "failed"
+
+    client.patch("/api/runs/preproc-sop", json={"is_template": False})
+    assert client.get("/api/runs/preproc-sop/memory").json()["is_template"] is False
+    client.patch("/api/runs/preproc-sop", json={"is_template": True})
 
     # GET /api/runs/{id}/memory also works against mocked GCS ArtifactStore
     fake_store = MagicMock()
@@ -2479,6 +2492,36 @@ def test_multi_ref_create_template_patch_and_memory_preview_endpoint(client, out
     assert st["reference_run_id"] == "run_ref_a"
     assert st["reference_run_name"] == "preproc-sop"
     assert st["reference_run_ids"] == ["run_ref_a", "run_ref_b"]
+    assert st["reference_run_names"] == {"run_ref_a": "preproc-sop", "run_ref_b": "conn-sop"}
+
+
+def test_get_run_state_active_prefers_iter_streamed_plots(client):
+    import src.web.server as srv
+
+    cb = srv.AgentProgressCallbackHandler("run_active_iter", asyncio.new_event_loop(), lambda _e: None)
+    cb.streamed_code_blocks = [{"code": "plot1()", "logs": "", "error": False}]
+    cb.streamed_plots = ["artifact:iter1_plot_1.png", "artifact:iter2_plot_1.png"]
+    cb.iter_streamed_plots = ["artifact:iter2_plot_1.png"]
+
+    try:
+        active_obj = {
+            "run_id": "run_active_iter",
+            "timestamp": "2026-12-16T00:00:00",
+            "directive": "PSD",
+            "container_data_path": "/mnt/data/sample.fif",
+            "phase": srv.RunPhase.EXECUTING,
+            "graph_app": None,
+            "graph_config": None,
+            "callback_handler": cb,
+        }
+        with patch.object(srv, "active_run", active_obj):
+            resp = client.get("/api/runs/run_active_iter/state")
+        assert resp.status_code == 200
+        state_payload = resp.json()["state"]
+        assert state_payload["generated_plots"] == ["/api/runs/run_active_iter/plots/iter2_plot_1.png"]
+        assert len(state_payload["executed_code_blocks"]) == 1
+    finally:
+        cb.loop.close()
 
 
 
