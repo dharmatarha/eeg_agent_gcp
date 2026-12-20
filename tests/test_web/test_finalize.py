@@ -516,7 +516,7 @@ class TestFinalizeRun:
             "con = mne_connectivity.spectral_connectivity_epochs(epochs, method='imcoh', mode='multitaper', fmin=8.0, fmax=12.0, faverage=True)\n"
         ]
         heur = _extract_methodology_heuristic("\n".join(code), "Alpha connectivity with imcoh")
-        assert heur["schema_version"] == 1
+        assert heur["schema_version"] == 2
         assert heur["paradigm"] == "connectivity"
         assert heur["preprocessing"]["resample_hz"] == 250.0
         assert heur["preprocessing"]["bandpass_hz"] == [0.5, 40.0]
@@ -537,7 +537,7 @@ class TestFinalizeRun:
         )
         with patch("src.agents.llm_factory.get_llm", return_value=mock_llm):
             merged = extract_methodology_metadata("Plan", code, use_llm=True)
-        assert merged["schema_version"] == 1
+        assert merged["schema_version"] == 2
         assert merged["preprocessing"]["bandpass_hz"] == [0.5, 40.0]
         assert merged["notes"] == "Alpha imcoh pipeline"
 
@@ -682,5 +682,56 @@ class TestFinalizeRun:
         gcs_mem = json.loads(objects[f"output/{run_id}/run_memory.json"].decode("utf-8"))
         assert gcs_res["reference_run_ids"] == ["ref_1", "ref_2"]
         assert gcs_mem["is_template"] is True
+
+
+def test_canonical_code_pruning_notebook_and_provenance(mock_app_and_state, tmp_path):
+    app, state = mock_app_and_state
+    state["executed_code_blocks"] = [
+        {"iteration": 1, "code": "import mne\nraw = mne.io.read_raw_fif('/mnt/data/old.fif')\nold_var = 1", "logs": "", "error": False},
+        {"iteration": 1, "code": "broken_call()", "logs": "NameError", "error": True},
+        {"iteration": 2, "code": "import mne\nraw = mne.io.read_raw_fif('/mnt/data/clean.fif')\nraw.filter(1.0, 40.0)", "logs": "", "error": False},
+        {"iteration": 2, "code": "print(len(raw.ch_names))", "logs": "64", "error": False},
+    ]
+    state["runtime_env"] = {"source": "live_probe", "memory_limit": "24g", "packages": {"mne": "1.9.0"}}
+    run_dir = tmp_path / "run_canon_01"
+    run_dir.mkdir()
+    (run_dir / "qc_summary.csv").write_text("subject,pct_dropped\nsub-01,2.5\n", encoding="utf-8")
+
+    res = finalize_run(
+        app,
+        {"configurable": {"thread_id": "run_canon_01"}},
+        "run_canon_01",
+        "Canonical test",
+        output_base_dir=str(tmp_path),
+        study_tag="oddball-2026",
+    )
+
+    with open(res["pipeline_path"], "r", encoding="utf-8") as f:
+        pipeline = f.read()
+    assert "old.fif" not in pipeline
+    assert "broken_call" not in pipeline
+    assert "clean.fif" in pipeline
+    assert "print(len(raw.ch_names))" in pipeline
+
+    with open(res["notebook_path"], "r", encoding="utf-8") as f:
+        nb = json.load(f)
+    assert nb["nbformat"] == 4 and nb["nbformat_minor"] == 5
+    nb_src = "\n".join("".join(c["source"]) for c in nb["cells"])
+    assert "clean.fif" in nb_src and "old.fif" not in nb_src
+
+    with open(res["report_path"], "r", encoding="utf-8") as f:
+        report = f.read()
+    # Full execution trace preserved in report Audit Appendix
+    assert "old.fif" in report
+    assert "### 5. Reproducibility & Runtime Environment" in report
+    assert "`mne==1.9.0`" in report
+
+    with open(res["memory_path"], "r", encoding="utf-8") as f:
+        mem = json.load(f)
+    assert mem["study_tag"] == "oddball-2026"
+    assert mem["methodology"]["qc_artifact_file"] == "qc_summary.csv"
+    assert mem["methodology"]["schema_version"] == 2
+    assert mem["runtime_env"]["packages"]["mne"] == "1.9.0"
+    assert mem["artifacts"]["notebook"] == "output/run_canon_01/analysis_notebook.ipynb"
 
 

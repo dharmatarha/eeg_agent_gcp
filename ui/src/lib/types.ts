@@ -7,10 +7,13 @@
 // Server → Client events (sent over WebSocket)
 // ---------------------------------------------------------------------------
 
+export type PlanKind = "plan_ready" | "needs_clarification";
+
 export type ServerEvent =
-  | { type: "status"; phase: RunPhase; message: string; seq?: number }
-  | { type: "plan_ready"; plan: string; seq?: number }
-  | { type: "hitl_required"; plan: string; seq?: number }
+  | { type: "status"; phase: RunPhase; message: string; queue_position?: number; seq?: number }
+  | { type: "plan_ready"; plan: string; plan_kind?: PlanKind; seq?: number }
+  | { type: "hitl_required"; plan: string; plan_kind?: PlanKind; seq?: number }
+  | { type: "privacy_notice"; message: string; redacted_fields?: string[]; seq?: number }
   | {
       type: "code_block";
       index: number;
@@ -87,11 +90,40 @@ export type RunPhase =
   | "ingest"
   | "planner"
   | "awaiting_hitl"
+  | "queued"
   | "executor"
   | "critic"
   | "finalizing"
   | "completed"
   | "failed";
+
+export type ArtifactCategory =
+  | "table"
+  | "code"
+  | "report"
+  | "plot"
+  | "eeg_derivative"
+  | "other";
+
+export interface RunArtifact {
+  path: string;
+  name: string;
+  size_bytes: number;
+  content_type: string;
+  category: ArtifactCategory;
+  modified_at?: string | null;
+}
+
+export interface ArtifactPreview {
+  path: string;
+  name: string;
+  content_type: string;
+  size_bytes: number;
+  truncated: boolean;
+  text: string;
+  columns?: string[];
+  rows?: string[][];
+}
 
 // ---------------------------------------------------------------------------
 // REST API types
@@ -133,6 +165,7 @@ export interface SignedUploadDescriptor {
 
 export interface UploadUrlsRequest {
   dataset_prefix?: string;
+  allow_overwrite?: boolean;
   files: UploadFileSpec[];
 }
 
@@ -151,7 +184,10 @@ export interface UploadProgress {
   currentFile?: string;
 }
 
-export type ReuseMode = "adapt_to_dataset" | "strict_replicate";
+export type ReuseMode =
+  | "adapt_to_dataset"
+  | "strict_replicate"
+  | "followup_derivatives";
 
 export interface MethodologySummary {
   schema_version?: number;
@@ -207,6 +243,7 @@ export interface RunMemoryPreview {
   status?: string;
   is_approved?: boolean | null;
   is_template?: boolean;
+  study_tag?: string | null;
   summary?: string | null;
   user_directive?: string | null;
   directive?: string | null;
@@ -234,6 +271,7 @@ export interface RunSummary {
   reference_run_id?: string | null;
   reference_run_ids?: string[];
   is_template?: boolean;
+  study_tag?: string | null;
 }
 
 export interface CreateRunRequest {
@@ -243,6 +281,7 @@ export interface CreateRunRequest {
   reference_run_ids?: string[];
   name?: string;
   reuse_mode?: ReuseMode;
+  study_tag?: string;
 }
 
 export interface CreateRunResponse {

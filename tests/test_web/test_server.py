@@ -17,6 +17,22 @@ import pytest
 from fastapi.testclient import TestClient
 
 
+@pytest.fixture(autouse=True)
+def _reset_active_run_registry():
+    """Ensure concurrent active_runs registry never leaks across tests."""
+    import src.web.server as server
+
+    server.active_runs.clear()
+    server.active_run = None
+    server._vm_execution_queue.clear()
+    server._vm_execution_locks.clear()
+    yield
+    server.active_runs.clear()
+    server.active_run = None
+    server._vm_execution_queue.clear()
+    server._vm_execution_locks.clear()
+
+
 @pytest.fixture
 def data_dir(tmp_path):
     """Create a realistic data directory with EEG files."""
@@ -269,17 +285,40 @@ class TestCreateRun:
         assert "escapes" in resp_symlink.json()["detail"]
 
     def test_rejects_concurrent_run(self, client, data_dir):
-        """Returns 409 when a run is already active."""
-        with patch("src.web.server.active_run", {"run_id": "existing_run"}):
-            response = client.post(
-                "/api/runs",
-                json={
-                    "data_path": "sample.fif",
-                    "directive": "Test",
-                },
-            )
-            assert response.status_code == 409
-            assert "already active" in response.json()["detail"]
+        """Allows concurrent Phase 0–2 runs up to MAX_CONCURRENT_PLANNING_RUNS, then returns 409."""
+        import src.web.server as server
+
+        server.active_runs.clear()
+        server.active_run = None
+        async def _noop_loop(*_args, **_kwargs):
+            return None
+
+        try:
+            with patch.object(server, "MAX_CONCURRENT_PLANNING_RUNS", 2), \
+                 patch.object(server, "run_execution_loop", side_effect=_noop_loop):
+                resp1 = client.post(
+                    "/api/runs",
+                    json={"data_path": "sample.fif", "directive": "Concurrent run 1"},
+                )
+                assert resp1.status_code == 200
+                resp2 = client.post(
+                    "/api/runs",
+                    json={"data_path": "sample.fif", "directive": "Concurrent run 2"},
+                )
+                assert resp2.status_code == 200
+                resp3 = client.post(
+                    "/api/runs",
+                    json={"data_path": "sample.fif", "directive": "Overflow run 3"},
+                )
+                assert resp3.status_code == 409
+                assert "concurrent" in resp3.json()["detail"].lower()
+        finally:
+            for entry in list(server.active_runs.values()):
+                task = entry.get("task")
+                if task is not None:
+                    task.cancel()
+            server.active_runs.clear()
+            server.active_run = None
 
     def test_rejects_invalid_reference_run(self, client, data_dir):
         """Returns 400 for a reference run that doesn't exist."""
@@ -2742,6 +2781,149 @@ def test_admin_runs_resync_auth_and_sync(client, monkeypatch):
     )
     assert ok_resp_2.status_code == 200
     assert ok_resp_2.json() == {"status": "ok", "synced": 0}
+
+
+def test_clarification_gate_blocks_empty_approve(client):
+    import src.web.server as server
+
+    ev = asyncio.Event()
+    server.active_runs["run_clarify_1"] = {
+        "run_id": "run_clarify_1",
+        "phase": server.RunPhase.AWAITING_HITL,
+        "plan_kind": "needs_clarification",
+        "hitl_event": ev,
+        "hitl_decision": None,
+        "created_by": None,
+    }
+    resp_409 = client.post("/api/runs/run_clarify_1/hitl", json={"decision": "approve"})
+    assert resp_409.status_code == 409
+    assert "clarification" in resp_409.json()["detail"].lower()
+
+    resp_200 = client.post(
+        "/api/runs/run_clarify_1/hitl",
+        json={"decision": "approve", "feedback": "Use mastoid reference and events 1 vs 2."},
+    )
+    assert resp_200.status_code == 200
+    assert ev.is_set() is True
+
+
+def test_artifacts_list_preview_download_and_traversal_block(client, output_dir):
+    import os
+    import src.web.server as server
+
+    run_dir = os.path.join(server.OUTPUT_DIR, "run_20260701_120000_abc12345")
+    with open(os.path.join(run_dir, "qc_summary.csv"), "w", encoding="utf-8") as f:
+        f.write("subject,bad_channels,pct_dropped\nsub-01,1,4.2\nsub-02,0,1.1\n")
+
+    list_resp = client.get("/api/runs/run_20260701_120000_abc12345/artifacts")
+    assert list_resp.status_code == 200
+    paths = [a["path"] for a in list_resp.json()["artifacts"]]
+    assert "qc_summary.csv" in paths
+
+    prev_resp = client.get("/api/runs/run_20260701_120000_abc12345/artifacts/qc_summary.csv?preview=true")
+    assert prev_resp.status_code == 200
+    prev = prev_resp.json()
+    assert prev["columns"] == ["subject", "bad_channels", "pct_dropped"]
+    assert len(prev["rows"]) == 2
+
+    dl_resp = client.get("/api/runs/run_20260701_120000_abc12345/artifacts/qc_summary.csv")
+    assert dl_resp.status_code == 200
+    assert "attachment" in dl_resp.headers.get("content-disposition", "")
+
+    bad_resp = client.get("/api/runs/run_20260701_120000_abc12345/artifacts/..%2Fsecret.txt")
+    assert bad_resp.status_code == 400
+
+
+def test_ownership_auth_on_cancel_and_patch(client, monkeypatch):
+    import src.web.server as server
+
+    monkeypatch.setenv("ADMIN_API_KEY", "admin-secret")
+    monkeypatch.setenv("IAP_ADMIN_EMAILS", "pi@lab.org")
+    monkeypatch.delenv("IAP_EXPECTED_AUDIENCE", raising=False)
+
+    mock_task = MagicMock()
+    server.active_runs["run_owned_1"] = {
+        "run_id": "run_owned_1",
+        "phase": server.RunPhase.AWAITING_HITL,
+        "created_by": "alice@lab.org",
+        "task": mock_task,
+        "event_log": [],
+        "event_lock": asyncio.Lock(),
+        "websockets": set(),
+        "cancel_event": MagicMock(),
+    }
+
+    r_cancel_403 = client.post(
+        "/api/runs/run_owned_1/cancel",
+        headers={"X-Goog-Authenticated-User-Email": "accounts.google.com:bob@lab.org"},
+    )
+    assert r_cancel_403.status_code == 403
+
+    r_patch_403 = client.patch(
+        "/api/runs/run_owned_1",
+        json={"study_tag": "hijack"},
+        headers={"X-Goog-Authenticated-User-Email": "accounts.google.com:bob@lab.org"},
+    )
+    assert r_patch_403.status_code == 403
+
+    r_patch_200 = client.patch(
+        "/api/runs/run_owned_1",
+        json={"study_tag": "oddball-2026"},
+        headers={"X-Goog-Authenticated-User-Email": "accounts.google.com:alice@lab.org"},
+    )
+    assert r_patch_200.status_code == 200
+    assert r_patch_200.json()["study_tag"] == "oddball-2026"
+
+    r_cancel_200 = client.post(
+        "/api/runs/run_owned_1/cancel",
+        headers={"X-Goog-Authenticated-User-Email": "accounts.google.com:pi@lab.org"},
+    )
+    assert r_cancel_200.status_code == 200
+
+
+def test_upload_urls_returns_409_on_conflict(client, monkeypatch):
+    from src.web.gcs_data import DatasetConflictError
+
+    monkeypatch.setenv("GCS_DATA_BUCKET", "my-eeg-bucket")
+    with patch(
+        "src.web.server.generate_upload_urls",
+        side_effect=DatasetConflictError(["study01/sub-01.fif"]),
+    ):
+        resp = client.post(
+            "/api/data/upload-urls",
+            json={"dataset_prefix": "study01", "files": [{"relative_path": "sub-01.fif", "size_bytes": 10}]},
+        )
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["conflicting_paths"] == ["study01/sub-01.fif"]
+
+
+def test_followup_derivatives_and_study_tag_endpoints(client, data_dir, output_dir):
+    import src.web.server as server
+
+    async def _noop_loop(*_args, **_kwargs):
+        return None
+
+    with patch.object(server, "run_execution_loop", side_effect=_noop_loop):
+        resp = client.post(
+            "/api/runs",
+            json={
+                "data_path": "sample.fif",
+                "directive": "Refine stats on parent epochs",
+                "reference_run_id": "run_20260701_120000_abc12345",
+                "reuse_mode": "followup_derivatives",
+                "study_tag": "erp-followup",
+            },
+        )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["reuse_mode"] == "followup_derivatives"
+    assert body["study_tag"] == "erp-followup"
+    entry = server.active_runs[body["run_id"]]
+    ref_mem = entry["initial_state"]["reference_run"]
+    assert any(p.startswith("/mnt/derivatives/run_20260701_120000_abc12345/") for p in ref_mem["derivative_files"])
+
+    filtered = client.get("/api/runs?study_tag=erp-followup").json()["runs"]
+    assert [r["run_id"] for r in filtered] == [body["run_id"]]
 
 
 

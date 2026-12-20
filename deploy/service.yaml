@@ -137,8 +137,13 @@ spec:
             - name: IAP_ADMIN_EMAILS
               value: "${DEV_USER_EMAIL}"
             # Default uses Google AI Studio via GOOGLE_API_KEY. To switch cleanly to Vertex AI ADC,
-            # set LLM_PROVIDER=vertexai, EMBEDDING_PROVIDER=vertexai, VERTEX_AI_LOCATION=${REGION},
-            # and override PLANNER_LLM_MODEL / EXECUTOR_LLM_MODEL / CRITIC_LLM_MODEL if needed.
+            # set LLM_PROVIDER=vertexai (and optionally EMBEDDING_PROVIDER=vertexai) when rendering.
+            - name: LLM_PROVIDER
+              value: "${LLM_PROVIDER}"
+            - name: VERTEX_AI_PROJECT
+              value: "${VERTEX_AI_PROJECT}"
+            - name: VERTEX_AI_LOCATION
+              value: "${VERTEX_AI_LOCATION}"
             - name: GOOGLE_API_KEY
               valueFrom:
                 secretKeyRef:

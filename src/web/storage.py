@@ -2,7 +2,9 @@
 
 from abc import ABC, abstractmethod
 import base64
+from datetime import datetime, timedelta, timezone
 import hashlib
+import mimetypes
 import os
 import posixpath
 import re
@@ -132,8 +134,55 @@ def _infer_text_content_type(filename: str) -> str:
     return {
         ".md": "text/markdown; charset=utf-8",
         ".json": "application/json; charset=utf-8",
+        ".ipynb": "application/x-ipynb+json; charset=utf-8",
         ".py": "text/x-python; charset=utf-8",
+        ".csv": "text/csv; charset=utf-8",
+        ".tsv": "text/tab-separated-values; charset=utf-8",
     }.get(ext, "text/plain; charset=utf-8")
+
+
+def infer_artifact_content_type(filename: str) -> str:
+    """Return a best-effort MIME content type for any artifact filename."""
+    ext = posixpath.splitext(filename.lower())[1]
+    explicit = {
+        ".md": "text/markdown; charset=utf-8",
+        ".json": "application/json; charset=utf-8",
+        ".ipynb": "application/x-ipynb+json; charset=utf-8",
+        ".py": "text/x-python; charset=utf-8",
+        ".csv": "text/csv; charset=utf-8",
+        ".tsv": "text/tab-separated-values; charset=utf-8",
+        ".txt": "text/plain; charset=utf-8",
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".svg": "image/svg+xml",
+        ".pdf": "application/pdf",
+        ".parquet": "application/vnd.apache.parquet",
+        ".fif": "application/octet-stream",
+        ".npz": "application/octet-stream",
+        ".npy": "application/octet-stream",
+    }
+    if ext in explicit:
+        return explicit[ext]
+    guessed, _ = mimetypes.guess_type(filename)
+    return guessed or "application/octet-stream"
+
+
+def classify_artifact_category(rel_path: str) -> str:
+    """Classify an artifact path into a researcher-facing UI category."""
+    ext = posixpath.splitext((rel_path or "").lower())[1]
+    if ext in {".csv", ".tsv", ".parquet"}:
+        return "table"
+    if ext in {".py", ".ipynb"}:
+        return "code"
+    if ext in {".md", ".json", ".txt"}:
+        return "report"
+    if ext in {".png", ".jpg", ".jpeg", ".webp", ".svg", ".pdf"}:
+        return "plot"
+    if ext in {".fif", ".set", ".fdt", ".edf", ".bdf", ".h5", ".hdf5", ".npz", ".npy", ".pkl"}:
+        return "eeg_derivative"
+    return "other"
 
 
 def _is_gcs_not_found(exc: Exception) -> bool:
@@ -188,6 +237,30 @@ class RunArtifactStore(ABC):
     @abstractmethod
     def list_files(self, run_id: str) -> list[str]:
         """Return sorted relative filenames stored for `run_id`."""
+
+    @abstractmethod
+    def list_artifacts(self, run_id: str) -> list[dict]:
+        """Return structured artifact descriptors stored for `run_id`."""
+
+    def read_bytes_slice(
+        self, run_id: str, rel_path: str, max_bytes: int = 65536
+    ) -> tuple[bytes, int, bool]:
+        """Read up to `max_bytes` from an artifact, returning `(data, total_size, truncated)`."""
+        raw = self.read_bytes(run_id, rel_path)
+        total = len(raw)
+        if total <= max_bytes:
+            return raw, total, False
+        return raw[:max_bytes], total, True
+
+    def generate_download_url(
+        self, run_id: str, rel_path: str, expiration_seconds: int = 300
+    ) -> Optional[str]:
+        """Return a direct download URL (e.g., GCS V4 signed URL), or None for local disk."""
+        return None
+
+    def resolve_local_artifact_path(self, run_id: str, rel_path: str) -> Optional[str]:
+        """Return a confined local filesystem path for direct FileResponse serving, if local."""
+        return None
 
     @abstractmethod
     def list_run_ids(self) -> list[str]:
@@ -298,9 +371,56 @@ class LocalArtifactStore(RunArtifactStore):
         for root, _, files in os.walk(run_dir):
             for fname in files:
                 full = os.path.join(root, fname)
+                if os.path.islink(full):
+                    continue
+                real_full = os.path.realpath(full)
+                try:
+                    if os.path.commonpath([run_dir, real_full]) != run_dir:
+                        continue
+                except ValueError:
+                    continue
                 rel = os.path.relpath(full, run_dir).replace("\\", "/").replace(os.sep, "/")
                 found.append(rel)
         return sorted(found)
+
+    def list_artifacts(self, run_id: str) -> list[dict]:
+        run_dir = self._resolve_run_dir(run_id)
+        if not os.path.isdir(run_dir):
+            return []
+        items: list[dict] = []
+        for rel in self.list_files(run_id):
+            try:
+                full = self._resolve_file(run_id, rel)
+                stat = os.stat(full)
+            except (ValueError, OSError):
+                continue
+            modified_at = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
+            items.append(
+                {
+                    "path": rel,
+                    "name": posixpath.basename(rel),
+                    "size_bytes": int(stat.st_size),
+                    "content_type": infer_artifact_content_type(rel),
+                    "category": classify_artifact_category(rel),
+                    "modified_at": modified_at,
+                }
+            )
+        return items
+
+    def read_bytes_slice(
+        self, run_id: str, rel_path: str, max_bytes: int = 65536
+    ) -> tuple[bytes, int, bool]:
+        path = self._resolve_file(run_id, rel_path)
+        total = os.path.getsize(path)
+        with open(path, "rb") as f:
+            data = f.read(max_bytes)
+        return data, int(total), total > max_bytes
+
+    def resolve_local_artifact_path(self, run_id: str, rel_path: str) -> Optional[str]:
+        path = self._resolve_file(run_id, rel_path)
+        if not os.path.isfile(path):
+            return None
+        return path
 
     def list_run_ids(self) -> list[str]:
         if not os.path.isdir(self.base_dir):
@@ -411,8 +531,73 @@ class GcsArtifactStore(RunArtifactStore):
         for blob in blobs:
             name = getattr(blob, "name", "")
             if name.startswith(run_prefix) and len(name) > len(run_prefix):
-                files.append(name[len(run_prefix) :])
+                rel = name[len(run_prefix) :]
+                if not rel.endswith("/"):
+                    files.append(rel)
         return sorted(files)
+
+    def list_artifacts(self, run_id: str) -> list[dict]:
+        run_prefix = self._run_prefix(run_id)
+        blobs = self._get_bucket().list_blobs(prefix=run_prefix)
+        items: list[dict] = []
+        for blob in blobs:
+            name = getattr(blob, "name", "") or ""
+            if not name.startswith(run_prefix) or len(name) <= len(run_prefix):
+                continue
+            rel = name[len(run_prefix) :]
+            if rel.endswith("/"):
+                continue
+            updated = getattr(blob, "updated", None)
+            modified_at = updated.isoformat() if hasattr(updated, "isoformat") else None
+            size_val = getattr(blob, "size", None)
+            content_type = getattr(blob, "content_type", None) or infer_artifact_content_type(rel)
+            items.append(
+                {
+                    "path": rel,
+                    "name": posixpath.basename(rel),
+                    "size_bytes": int(size_val) if isinstance(size_val, (int, float)) else 0,
+                    "content_type": content_type,
+                    "category": classify_artifact_category(rel),
+                    "modified_at": modified_at,
+                }
+            )
+        items.sort(key=lambda it: it["path"])
+        return items
+
+    def read_bytes_slice(
+        self, run_id: str, rel_path: str, max_bytes: int = 65536
+    ) -> tuple[bytes, int, bool]:
+        blob_name = self._blob_name(run_id, rel_path)
+        blob = self._get_bucket().blob(blob_name)
+        try:
+            blob.reload()
+            total = int(getattr(blob, "size", 0) or 0)
+            if total > max_bytes:
+                chunk = blob.download_as_bytes(start=0, end=max_bytes - 1)
+                return chunk, total, True
+            data = blob.download_as_bytes()
+            actual_total = max(total, len(data))
+            return data[:max_bytes], actual_total, actual_total > max_bytes
+        except Exception as e:
+            if _is_gcs_not_found(e):
+                raise FileNotFoundError(blob_name) from e
+            raise
+
+    def generate_download_url(
+        self, run_id: str, rel_path: str, expiration_seconds: int = 300
+    ) -> Optional[str]:
+        clean_rel = _validate_rel_path(rel_path)
+        blob_name = self._blob_name(run_id, clean_rel)
+        blob = self._get_bucket().blob(blob_name)
+        if not blob.exists():
+            raise FileNotFoundError(blob_name)
+        basename = posixpath.basename(clean_rel).replace('"', "_")
+        return blob.generate_signed_url(
+            version="v4",
+            expiration=timedelta(seconds=expiration_seconds),
+            method="GET",
+            response_disposition=f'attachment; filename="{basename}"',
+        )
 
     def list_run_ids(self) -> list[str]:
         base_prefix = f"{self.prefix}/" if self.prefix else ""

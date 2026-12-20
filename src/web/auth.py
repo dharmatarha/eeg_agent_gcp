@@ -172,3 +172,27 @@ def is_admin_authorized(
         return True, "iap_admin"
 
     return False, "Admin authorization required (valid IAP admin email or X-Admin-Key)."
+
+
+def is_owner_or_admin(
+    resource_creator: Optional[str],
+    iap_email: Optional[str],
+    admin_key_header: Optional[str],
+) -> bool:
+    """
+    Allow mutation/cancellation when the caller is:
+    - an admin (`is_admin_authorized`),
+    - running in open local dev mode (no IAP identity and no admin key/list configured), or
+    - the run creator (case-insensitive email match).
+    """
+    allowed_admin, method = is_admin_authorized(iap_email, admin_key_header)
+    if allowed_admin and method in {"admin_key", "iap_admin"}:
+        return True
+    normalized_caller = extract_iap_user_email(iap_email)
+    if not normalized_caller and method == "open":
+        return True
+    normalized_creator = extract_iap_user_email(resource_creator)
+    if not normalized_creator:
+        # Legacy/unowned run created before IAP identity tracking
+        return True
+    return bool(normalized_caller and normalized_caller == normalized_creator)

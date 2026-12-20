@@ -8,8 +8,19 @@ from typing import Any, Optional
 from src.web.storage import get_default_gcs_client
 
 GCS_DATA_PREFIX_DEFAULT = "datasets"
-GCS_VISIBLE_EEG_EXTENSIONS = {".fif", ".set", ".edf", ".bdf", ".vhdr"}
+GCS_VISIBLE_EEG_EXTENSIONS = {".fif", ".set", ".edf", ".bdf", ".vhdr", ".cnt", ".cdt", ".xdf", ".mff"}
+GCS_ALLOWED_SIDECAR_EXTENSIONS = {".dpa", ".cef", ".ceo", ".xml", ".bin", ".vmrk", ".eeg", ".fdt"}
 GCS_VISIBLE_ARCHIVE_EXTENSIONS = {".zip", ".tgz"}
+
+
+class DatasetConflictError(Exception):
+    """Raised when uploading files that already exist in GCS with `allow_overwrite=False`."""
+
+    def __init__(self, conflicting_paths: list[str]):
+        self.conflicting_paths = list(conflicting_paths)
+        super().__init__(
+            f"{len(self.conflicting_paths)} file(s) already exist in GCS."
+        )
 RESUMABLE_THRESHOLD_BYTES = 32 * 1024 * 1024
 MAX_UPLOAD_BATCH_FILES = 1000
 MAX_UPLOAD_FILE_BYTES = 10 * 1024 * 1024 * 1024
@@ -224,6 +235,7 @@ def generate_upload_urls(
     dataset_prefix: Optional[str] = None,
     prefix: str = GCS_DATA_PREFIX_DEFAULT,
     expiration_seconds: int = DEFAULT_SIGNED_URL_EXPIRATION_SECONDS,
+    allow_overwrite: bool = False,
     client: Any = None,
     credentials: Any = None,
 ) -> dict[str, Any]:
@@ -274,6 +286,16 @@ def generate_upload_urls(
 
     signing_kwargs = _resolve_signing_kwargs(credentials=credentials)
     bucket = client.bucket(bucket_name)
+
+    if not allow_overwrite:
+        conflicts: list[str] = []
+        for dest_rel_path, object_name, _, _ in validated_specs:
+            blob = bucket.blob(object_name)
+            exists_fn = getattr(blob, "exists", None)
+            if callable(exists_fn) and exists_fn():
+                conflicts.append(dest_rel_path)
+        if conflicts:
+            raise DatasetConflictError(conflicts)
 
     uploads: list[dict[str, Any]] = []
     length_range = f"0,{MAX_UPLOAD_FILE_BYTES}"

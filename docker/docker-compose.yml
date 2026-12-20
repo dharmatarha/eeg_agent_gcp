@@ -16,6 +16,7 @@ services:
       - "127.0.0.1:8888:8888"
     volumes:
       - ${EEG_DATA_DIR:-../data}:/mnt/data:ro
+      - ../output:/mnt/derivatives:ro
       - ../output:/output
       - mne_data:/opt/mne_data
     environment:

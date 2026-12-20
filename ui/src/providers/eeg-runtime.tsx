@@ -30,7 +30,13 @@ import {
   submitHitlDecision,
   type RunStateResponse,
 } from "@/lib/api";
-import type { EegMessage, ReuseMode, RunPhase, ServerEvent } from "@/lib/types";
+import type {
+  EegMessage,
+  PlanKind,
+  ReuseMode,
+  RunPhase,
+  ServerEvent,
+} from "@/lib/types";
 
 // ---------------------------------------------------------------------------
 // Context for imperative actions (HITL, cancel, phase tracking)
@@ -50,6 +56,9 @@ interface EegSessionContext {
   referenceRunName: string | null;
   referenceRunNames: Record<string, string>;
   reuseMode: ReuseMode;
+  planKind: PlanKind;
+  privacyNotice: string | null;
+  dismissPrivacyNotice: () => void;
   planRejected: boolean;
   setRunName: (name: string | null) => void;
   setRunSummary: (summary: string | null) => void;
@@ -83,6 +92,9 @@ const SessionCtx = createContext<EegSessionContext>({
   referenceRunName: null,
   referenceRunNames: {},
   reuseMode: "adapt_to_dataset",
+  planKind: "plan_ready",
+  privacyNotice: null,
+  dismissPrivacyNotice: () => {},
   planRejected: false,
   setRunName: () => {},
   setRunSummary: () => {},
@@ -138,6 +150,11 @@ function buildHydratedMessages(runState: RunStateResponse): {
         runState.phase === "completed";
 
   if (runState.state?.analysis_plan) {
+    const hydratedPlanKind: PlanKind =
+      runState.plan_kind === "needs_clarification" ||
+      runState.state?.plan_kind === "needs_clarification"
+        ? "needs_clarification"
+        : "plan_ready";
     hydrated.push({
       id: nextId(),
       role: "assistant",
@@ -146,6 +163,7 @@ function buildHydratedMessages(runState: RunStateResponse): {
           ? "plan_ready"
           : "hitl_required",
       content: runState.state.analysis_plan,
+      metadata: { planKind: hydratedPlanKind },
       timestamp: now,
     });
   }
@@ -267,8 +285,11 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
   const [referenceRunName, setReferenceRunName] = useState<string | null>(null);
   const [referenceRunNames, setReferenceRunNames] = useState<Record<string, string>>({});
   const [reuseMode, setReuseMode] = useState<ReuseMode>("adapt_to_dataset");
+  const [planKind, setPlanKind] = useState<PlanKind>("plan_ready");
+  const [privacyNotice, setPrivacyNotice] = useState<string | null>(null);
   const [planRejected, setPlanRejected] = useState(false);
   const [isConnected, setIsConnected] = useState(false);
+  const dismissPrivacyNotice = useCallback(() => setPrivacyNotice(null), []);
 
   const wsRef = useRef<WsClient | null>(null);
   const lastSeqRef = useRef<number>(0);
@@ -438,8 +459,21 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
       runState.reuse_mode ??
       (typeof memoryObj?.reuse_mode === "string" ? memoryObj.reuse_mode : undefined);
     setReuseMode(
-      rawReuseMode === "strict_replicate" ? "strict_replicate" : "adapt_to_dataset"
+      rawReuseMode === "strict_replicate"
+        ? "strict_replicate"
+        : rawReuseMode === "followup_derivatives"
+          ? "followup_derivatives"
+          : "adapt_to_dataset"
     );
+    setPlanKind(
+      runState.plan_kind === "needs_clarification" ||
+        runState.state?.plan_kind === "needs_clarification"
+        ? "needs_clarification"
+        : "plan_ready"
+    );
+    const hydratedPrivacy =
+      runState.privacy_notice || runState.state?.privacy_notice || null;
+    setPrivacyNotice(hydratedPrivacy ? String(hydratedPrivacy) : null);
     const { messages: hydrated, wasPlanRejected } = buildHydratedMessages(runState);
     setPlanRejected(wasPlanRejected);
     setMessages(hydrated);
@@ -502,25 +536,43 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
           });
           break;
 
-        case "plan_ready":
+        case "plan_ready": {
+          const kind: PlanKind =
+            event.plan_kind === "needs_clarification"
+              ? "needs_clarification"
+              : "plan_ready";
+          setPlanKind(kind);
           addOrUpdateMessage({
             id,
             role: "assistant",
             type: "plan_ready",
             content: event.plan,
+            metadata: { planKind: kind },
             timestamp: now,
           });
           break;
+        }
 
-        case "hitl_required":
+        case "hitl_required": {
+          const kind: PlanKind =
+            event.plan_kind === "needs_clarification"
+              ? "needs_clarification"
+              : "plan_ready";
+          setPlanKind(kind);
           setPhase("awaiting_hitl");
           addOrUpdateMessage({
             id,
             role: "assistant",
             type: "hitl_required",
             content: event.plan,
+            metadata: { planKind: kind },
             timestamp: now,
           });
+          break;
+        }
+
+        case "privacy_notice":
+          setPrivacyNotice(event.message);
           break;
 
         case "code_block":
@@ -1039,6 +1091,9 @@ export function EegRuntimeProvider({ children }: { children: ReactNode }) {
     referenceRunName,
     referenceRunNames,
     reuseMode,
+    planKind,
+    privacyNotice,
+    dismissPrivacyNotice,
     planRejected,
     setRunName,
     setRunSummary,

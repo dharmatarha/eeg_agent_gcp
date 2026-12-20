@@ -33,7 +33,118 @@ logger = logging.getLogger("eeg_agent.finalize")
 AUDIT_APPENDIX_MARKER = "<!-- AUDIT_APPENDIX_START -->"
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
 MAX_REPORT_LOG_CHARS = 20000
-METHODOLOGY_SCHEMA_VERSION = 1
+METHODOLOGY_SCHEMA_VERSION = 2
+
+
+def _extract_ast_load_store(code: str) -> tuple[set[str], set[str], bool]:
+    """
+    Return `(stored_names, loaded_names, is_restart)` via Python AST inspection.
+
+    `is_restart` is True when a block re-reads a raw EEG dataset (`read_raw*` or
+    `read_raw_bids`), indicating a fresh pipeline branch when appearing in a later iteration.
+    """
+    tree = ast.parse(code)
+    stored: set[str] = set()
+    loaded: set[str] = set()
+    is_restart = False
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                stored.add((alias.asname or alias.name.split(".")[0]).strip())
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != "*":
+                    stored.add((alias.asname or alias.name).strip())
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            stored.add(node.name)
+        elif isinstance(node, ast.Name):
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                stored.add(node.id)
+            elif isinstance(node.ctx, ast.Load):
+                loaded.add(node.id)
+        elif isinstance(node, ast.Call):
+            fname = ""
+            if isinstance(node.func, ast.Name):
+                fname = node.func.id
+            elif isinstance(node.func, ast.Attribute):
+                fname = node.func.attr
+            if fname.startswith("read_raw"):
+                is_restart = True
+
+    # Exclude names that are only defined and used locally within this same block
+    external_loads = loaded - stored
+    return stored, external_loads, is_restart
+
+
+def _select_canonical_code_blocks(executed_code_blocks: list[dict]) -> list[tuple[int, dict]]:
+    """
+    Select the clean canonical sequence of `(orig_index_1based, block)` entries
+    for `analysis_pipeline.py` and `analysis_notebook.ipynb`.
+
+    Prunes failed blocks, consecutive duplicates, and superseded Critic-rejected
+    iterations when a later iteration restarts independently (using AST Load/Store
+    dependency tracking to keep any earlier setup/helper blocks still referenced).
+    """
+    ok_entries: list[tuple[int, dict]] = []
+    prev_code: Optional[str] = None
+    for idx, block in enumerate(executed_code_blocks or []):
+        if block.get("error", False):
+            continue
+        code = str(block.get("code") or "").strip()
+        if not code or code == prev_code:
+            continue
+        prev_code = code
+        ok_entries.append((idx + 1, block))
+
+    if len(ok_entries) <= 1:
+        return ok_entries
+
+    # Parse AST metadata conservatively (unparseable blocks are always retained)
+    parsed: list[tuple[set[str], set[str], bool, bool]] = []
+    for _, block in ok_entries:
+        code = str(block.get("code") or "").strip()
+        try:
+            stored, loaded, is_restart = _extract_ast_load_store(code)
+            parsed.append((stored, loaded, is_restart, True))
+        except SyntaxError:
+            parsed.append((set(), set(), False, False))
+
+    iterations = [b.get("iteration") for _, b in ok_entries]
+    has_multiple_iters = len({it for it in iterations if it is not None}) > 1
+    max_iter = max((it for it in iterations if it is not None), default=None)
+
+    if not has_multiple_iters or max_iter is None:
+        return ok_entries
+
+    # Check whether the final iteration contains an independent pipeline restart (`read_raw*`)
+    final_indices = [i for i, (_, b) in enumerate(ok_entries) if b.get("iteration") == max_iter]
+    if not final_indices:
+        return ok_entries
+    final_restarts = any(parsed[i][2] for i in final_indices)
+    if not final_restarts:
+        # Later iteration builds incrementally on earlier stateful kernel variables
+        return ok_entries
+
+    kept_flags = [False] * len(ok_entries)
+    needed_names: set[str] = set()
+    final_set = set(final_indices)
+
+    # Walk backwards tracking live symbols so a redefined symbol in Iteration 2
+    # (e.g. `raw = read_raw_fif(...)`) satisfies later blocks without pulling in Iteration 1.
+    for i in range(len(ok_entries) - 1, -1, -1):
+        stored, loaded, _, parse_ok = parsed[i]
+        if i in final_set:
+            kept_flags[i] = True
+            needed_names -= stored
+            needed_names.update(loaded)
+        elif not parse_ok or (stored & needed_names):
+            kept_flags[i] = True
+            needed_names -= stored
+            needed_names.update(loaded)
+
+    selected = [ok_entries[i] for i, keep in enumerate(kept_flags) if keep]
+    return selected or ok_entries
 
 
 def _sanitize_docstring_text(text: str) -> str:
@@ -674,6 +785,32 @@ def _extract_methodology_heuristic(code_text: str, analysis_plan: str = "") -> d
     else:
         paradigm = "general"
 
+    stats_method = None
+    if "pingouin" in imported or "rm_anova" in combined_lower or "anova" in combined_lower:
+        stats_method = "anova"
+    elif "mixedlm" in combined_lower or "lmm" in combined_lower:
+        stats_method = "lmm"
+    elif "permutation_cluster" in combined_lower:
+        stats_method = "cluster_permutation"
+    elif "ttest" in combined_lower or "t-test" in combined_lower:
+        stats_method = "ttest"
+
+    mc_correction = None
+    if "fdrcorrection" in combined_lower or "fdr_bh" in combined_lower or "fdr" in combined_lower:
+        mc_correction = "fdr_bh"
+    elif "bonferroni" in combined_lower:
+        mc_correction = "bonferroni"
+
+    seed_match = re.search(r"random_state\s*=\s*(\d+)", code_text or "")
+    n_perm_match = re.search(r"n_permutations\s*=\s*(\d+)", code_text or "")
+    statistics_meta = {
+        "method": stats_method,
+        "multiple_comparisons": mc_correction,
+        "alpha": 0.05 if ("0.05" in combined_lower and stats_method) else None,
+        "n_permutations": int(n_perm_match.group(1)) if n_perm_match else None,
+        "random_state": int(seed_match.group(1)) if seed_match else None,
+    }
+
     return {
         "schema_version": METHODOLOGY_SCHEMA_VERSION,
         "paradigm": paradigm,
@@ -682,6 +819,8 @@ def _extract_methodology_heuristic(code_text: str, analysis_plan: str = "") -> d
         "spectral": spectral,
         "connectivity": connectivity,
         "source_space": source_space,
+        "statistics": statistics_meta,
+        "qc_artifact_file": None,
         "libraries": imported,
         "notes": None,
     }
@@ -777,6 +916,108 @@ def extract_methodology_metadata(
     return baseline
 
 
+def _to_notebook_source(text: str) -> list[str]:
+    """Split text into Jupyter nbformat `source` line strings preserving trailing newlines."""
+    if not text:
+        return []
+    return text.splitlines(keepends=True)
+
+
+def build_analysis_notebook_json(
+    run_id: str,
+    user_directive: str,
+    data_path: str,
+    analysis_plan: str,
+    code_blocks: list[dict],
+    runtime_env: Optional[dict] = None,
+    study_tag: Optional[str] = None,
+) -> str:
+    """Build a valid Jupyter nbformat v4.5 JSON notebook string from canonical code blocks."""
+    header_lines = [
+        f"# EEG Analysis Notebook — `{run_id}`\n\n",
+        f"- **Data Path:** `{data_path or 'N/A'}`\n",
+    ]
+    if study_tag:
+        header_lines.append(f"- **Study Tag:** `{study_tag}`\n")
+    header_lines.append(f"- **Directive:** {user_directive or 'N/A'}\n")
+    if isinstance(runtime_env, dict) and runtime_env:
+        pkgs = runtime_env.get("packages") or {}
+        if isinstance(pkgs, dict) and pkgs:
+            key_versions = ", ".join(
+                f"{k}=={v}" for k, v in list(pkgs.items())[:8] if v
+            )
+            if key_versions:
+                header_lines.append(f"- **Environment:** `{key_versions}`\n")
+    if analysis_plan:
+        excerpt = analysis_plan.strip()
+        if len(excerpt) > 3000:
+            excerpt = excerpt[:3000] + "\n\n... *(truncated; see final_report.md for full plan)*"
+        header_lines.append(f"\n## Analysis Plan\n\n{excerpt}\n")
+
+    cells: list[dict] = [
+        {
+            "cell_type": "markdown",
+            "id": "eeg-header-0",
+            "metadata": {},
+            "source": _to_notebook_source("".join(header_lines)),
+        },
+        {
+            "cell_type": "code",
+            "id": "eeg-setup-1",
+            "execution_count": None,
+            "metadata": {},
+            "outputs": [],
+            "source": _to_notebook_source(
+                "import os\n"
+                "import mne\n\n"
+                "os.environ.setdefault('MNE_MEMMAP_MIN_SIZE', '10M')\n"
+                "mne.set_config('MNE_MEMMAP_MIN_SIZE', '10M')\n"
+                "OUTPUT_DIR = os.environ.get('EEG_OUTPUT_DIR', './output')\n"
+                "os.makedirs(OUTPUT_DIR, exist_ok=True)\n"
+            ),
+        },
+    ]
+
+    for idx, block in enumerate(code_blocks, start=1):
+        code_text = str(block.get("code") or "").strip()
+        if not code_text:
+            continue
+        cells.append(
+            {
+                "cell_type": "code",
+                "id": f"eeg-block-{idx}",
+                "execution_count": None,
+                "metadata": {},
+                "outputs": [],
+                "source": _to_notebook_source(code_text + "\n"),
+            }
+        )
+
+    notebook = {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {
+            "kernelspec": {
+                "display_name": "Python 3",
+                "language": "python",
+                "name": "python3",
+            },
+            "language_info": {
+                "name": "python",
+                "version": "3.11",
+                "file_extension": ".py",
+                "mimetype": "text/x-python",
+            },
+            "eeg_adk": {
+                "run_id": run_id,
+                "study_tag": study_tag,
+            },
+        },
+        "cells": cells,
+    }
+    return json.dumps(notebook, indent=2)
+
+
 def finalize_run(
     app,
     config: dict,
@@ -787,6 +1028,7 @@ def finalize_run(
     use_llm_summary: Optional[bool] = None,
     created_by: Optional[str] = None,
     artifact_store: Optional[RunArtifactStore] = None,
+    study_tag: Optional[str] = None,
 ) -> dict:
     """
     Generate all output artifacts for a completed graph run.
@@ -897,25 +1139,23 @@ def finalize_run(
         except Exception as e:
             logger.warning("Could not read swept plot artifact %s for %s: %s", rel_name, thread_id, e)
 
-    # --- Compile successful code blocks into analysis_pipeline.py ---
+    # --- Compile canonical successful code blocks into analysis_pipeline.py & analysis_notebook.ipynb ---
     executed_code_blocks = state_data.get("executed_code_blocks", [])
+    canonical_pairs = _select_canonical_code_blocks(executed_code_blocks)
+    canonical_blocks = [block for _, block in canonical_pairs]
     successful_code = []
-    prev_code = None
-
-    for idx, block in enumerate(executed_code_blocks):
-        if not block.get("error", False):
-            code = block.get("code", "").strip()
-            if code and code != prev_code:
-                prev_code = code
-                iteration = block.get("iteration")
-                header = (
-                    f"# --- Iteration {iteration}, Code Block {idx + 1} ---"
-                    if iteration
-                    else f"# --- Code Block {idx + 1} ---"
-                )
-                successful_code.append(f"{header}\n{code}\n")
+    for orig_idx, block in canonical_pairs:
+        code = str(block.get("code") or "").strip()
+        iteration = block.get("iteration")
+        header = (
+            f"# --- Iteration {iteration}, Code Block {orig_idx} ---"
+            if iteration
+            else f"# --- Code Block {orig_idx} ---"
+        )
+        successful_code.append(f"{header}\n{code}\n")
 
     pipeline_path = None
+    notebook_path = None
     if successful_code:
         pipeline_parts = [
             "#!/usr/bin/env python\n",
@@ -925,7 +1165,7 @@ def finalize_run(
         ]
         if state_data.get("retry_count", 0) > 0:
             pipeline_parts.append(
-                "Note: Earlier iterations' non-duplicate successful blocks are retained for stateful variable continuity.\n"
+                "Note: Canonical blocks selected via AST dependency analysis; full execution trace is preserved in final_report.md.\n"
             )
         pipeline_parts.extend([
             '"""\n\n',
@@ -939,6 +1179,23 @@ def finalize_run(
             "".join(pipeline_parts),
         )
         logger.info("Saved successful analysis pipeline script to %s", pipeline_path)
+
+        notebook_json = build_analysis_notebook_json(
+            run_id=thread_id,
+            user_directive=directive,
+            data_path=state_data.get("data_path", ""),
+            analysis_plan=state_data.get("analysis_plan", ""),
+            code_blocks=canonical_blocks,
+            runtime_env=state_data.get("runtime_env"),
+            study_tag=study_tag,
+        )
+        notebook_path = store.write_text(
+            thread_id,
+            "analysis_notebook.ipynb",
+            notebook_json,
+            content_type="application/x-ipynb+json; charset=utf-8",
+        )
+        logger.info("Saved reproducible Jupyter notebook to %s", notebook_path)
 
     clean_name = run_name.strip() if isinstance(run_name, str) and run_name.strip() else None
     clean_creator = created_by.strip() if isinstance(created_by, str) and created_by.strip() else None
@@ -960,6 +1217,9 @@ def finalize_run(
         critic_feedback=state_data.get("critic_feedback", ""),
         use_llm=should_use_llm,
     )
+    if store.exists(thread_id, "qc_summary.csv"):
+        methodology["qc_artifact_file"] = "qc_summary.csv"
+    runtime_env = state_data.get("runtime_env") or {}
 
     # --- Generate final_report.md (primary results first, audit appendix second) ---
     report_title = clean_name if clean_name else f"Session `{thread_id}`"
@@ -1029,6 +1289,22 @@ def finalize_run(
             report_parts.append(_format_fenced_block(cleaned_logs))
             report_parts.append("\n")
 
+    if isinstance(runtime_env, dict) and runtime_env:
+        report_parts.append("### 5. Reproducibility & Runtime Environment\n")
+        report_parts.append(f"- **Source:** `{runtime_env.get('source', 'live_probe')}`\n")
+        if runtime_env.get("memory_limit"):
+            report_parts.append(f"- **Memory Limit:** `{runtime_env.get('memory_limit')}`\n")
+        if runtime_env.get("mpl_backend"):
+            report_parts.append(f"- **MPLBACKEND:** `{runtime_env.get('mpl_backend')}`\n")
+        pkgs = runtime_env.get("packages") or {}
+        if isinstance(pkgs, dict) and pkgs:
+            pkg_rows = [f"`{k}=={v}`" for k, v in sorted(pkgs.items()) if v]
+            if pkg_rows:
+                report_parts.append(f"- **Packages:** {', '.join(pkg_rows)}\n")
+        if methodology.get("qc_artifact_file"):
+            report_parts.append(f"- **QC Artifact:** `{methodology['qc_artifact_file']}`\n")
+        report_parts.append("\n")
+
     report_path = store.write_text(thread_id, "final_report.md", "".join(report_parts))
     logger.info("Report saved to %s", report_path)
 
@@ -1071,6 +1347,8 @@ def finalize_run(
             "reference_run_id": reference_run_id,
             "reference_run_ids": reference_run_ids,
             "is_template": existing_template_flag,
+            "study_tag": (study_tag.strip() if isinstance(study_tag, str) and study_tag.strip() else None),
+            "runtime_env": runtime_env if isinstance(runtime_env, dict) and runtime_env else None,
             "methodology": methodology,
             "timestamp": datetime.now().isoformat(),
             "user_directive": directive,
@@ -1086,6 +1364,11 @@ def finalize_run(
                 "pipeline_script": (
                     f"output/{thread_id}/analysis_pipeline.py"
                     if successful_code
+                    else None
+                ),
+                "notebook": (
+                    f"output/{thread_id}/analysis_notebook.ipynb"
+                    if notebook_path
                     else None
                 ),
                 "report": f"output/{thread_id}/final_report.md",
@@ -1105,6 +1388,7 @@ def finalize_run(
         "output_dir": output_dir,
         "report_path": report_path,
         "pipeline_path": pipeline_path,
+        "notebook_path": notebook_path,
         "plot_files": plot_files,
         "memory_path": memory_path,
         "name": clean_name,
@@ -1114,4 +1398,5 @@ def finalize_run(
         "reference_run_id": reference_run_id,
         "reference_run_ids": reference_run_ids,
         "is_approved": state_data.get("is_approved", False),
+        "study_tag": study_tag,
     }

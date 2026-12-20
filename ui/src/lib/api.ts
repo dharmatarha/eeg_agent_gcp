@@ -3,10 +3,12 @@
  */
 
 import type {
+  ArtifactPreview,
   BrowseResponse,
   CreateRunRequest,
   CreateRunResponse,
   ReuseMode,
+  RunArtifact,
   RunMemoryPreview,
   RunSummary,
   SignedUploadDescriptor,
@@ -27,12 +29,17 @@ export interface RunStateResponse {
   reference_run_name?: string | null;
   reference_run_names?: Record<string, string>;
   reuse_mode?: ReuseMode;
+  plan_kind?: "plan_ready" | "needs_clarification";
+  privacy_notice?: string | null;
+  study_tag?: string | null;
   phase: string;
   state?: {
     user_directive?: string;
     data_path?: string;
     raw_metadata?: string;
     analysis_plan?: string;
+    plan_kind?: "plan_ready" | "needs_clarification";
+    privacy_notice?: string | null;
     plan_approved?: boolean;
     executed_code_blocks?: Array<{
       code: string;
@@ -100,6 +107,7 @@ export interface ListRunsParams {
   approved_only?: boolean;
   templates_only?: boolean;
   created_by?: string;
+  study_tag?: string;
 }
 
 /** List or search past completed and active runs. */
@@ -110,6 +118,7 @@ export async function listRuns(params?: ListRunsParams): Promise<RunSummary[]> {
   if (params?.approved_only) qs.set("approved_only", "true");
   if (params?.templates_only) qs.set("templates_only", "true");
   if (params?.created_by?.trim()) qs.set("created_by", params.created_by.trim());
+  if (params?.study_tag?.trim()) qs.set("study_tag", params.study_tag.trim());
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
   const data = await fetchJson<{ runs: RunSummary[] }>(`/api/runs${suffix}`);
   return data.runs;
@@ -244,14 +253,42 @@ export function resolvePlotSrc(urlOrPath: string): string {
   return `${apiUrl}${trimmed.startsWith("/") ? trimmed : `/${trimmed}`}`;
 }
 
+export class UploadConflictError extends Error {
+  conflictingPaths: string[];
+  constructor(message: string, conflictingPaths: string[]) {
+    super(message);
+    this.name = "UploadConflictError";
+    this.conflictingPaths = conflictingPaths;
+  }
+}
+
 /** Request GCS V4 Signed Upload URLs from the backend. */
 export async function requestUploadUrls(
   req: UploadUrlsRequest
 ): Promise<UploadUrlsResponse> {
-  return fetchJson<UploadUrlsResponse>("/api/data/upload-urls", {
+  const res = await fetch(`${getApiUrl()}/api/data/upload-urls`, {
     method: "POST",
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(req),
   });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({ detail: res.statusText }));
+    const detail = body?.detail;
+    if (res.status === 409 && detail && typeof detail === "object") {
+      const conflicts = Array.isArray(detail.conflicting_paths)
+        ? detail.conflicting_paths.map(String)
+        : [];
+      const msg =
+        typeof detail.message === "string"
+          ? detail.message
+          : "One or more files already exist in GCS.";
+      throw new UploadConflictError(msg, conflicts);
+    }
+    throw new Error(
+      typeof detail === "string" ? detail : `HTTP ${res.status}`
+    );
+  }
+  return res.json();
 }
 
 function isHiddenOrIgnoredUploadPath(relPath: string): boolean {
@@ -484,6 +521,7 @@ export async function uploadFilesToGcs(
   items: LocalUploadItem[],
   options?: {
     datasetPrefix?: string;
+    allowOverwrite?: boolean;
     onProgress?: (progress: UploadProgress) => void;
     concurrency?: number;
   }
@@ -523,6 +561,7 @@ export async function uploadFilesToGcs(
     const slice = cleanItems.slice(i, i + SIGN_BATCH_SIZE);
     const resp = await requestUploadUrls({
       dataset_prefix: options?.datasetPrefix?.trim() || undefined,
+      allow_overwrite: Boolean(options?.allowOverwrite),
       files: slice.map(({ file, relativePath }) => ({
         relative_path: relativePath,
         content_type: file.type || "application/octet-stream",
@@ -595,6 +634,34 @@ export function getStreamUrl(runId: string, lastSeq?: number): string {
 /** Get the URL for a plot image. */
 export function getPlotUrl(runId: string, filename: string): string {
   return `${getApiUrl()}/api/runs/${encodeURIComponent(runId)}/plots/${encodeURIComponent(filename)}`;
+}
+
+/** List downloadable artifacts for a run. */
+export async function listRunArtifacts(runId: string): Promise<RunArtifact[]> {
+  const res = await fetchJson<{ run_id: string; artifacts: RunArtifact[] }>(
+    `/api/runs/${encodeURIComponent(runId)}/artifacts`
+  );
+  return res.artifacts || [];
+}
+
+/** Build a direct download URL for a run artifact (handles nested relative paths). */
+export function getArtifactDownloadUrl(runId: string, artifactPath: string): string {
+  const encodedPath = artifactPath
+    .split("/")
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+  return `${getApiUrl()}/api/runs/${encodeURIComponent(runId)}/artifacts/${encodedPath}`;
+}
+
+/** Fetch an inline text/table preview for a run artifact. */
+export async function getArtifactPreview(
+  runId: string,
+  artifactPath: string
+): Promise<ArtifactPreview> {
+  return fetchJson<ArtifactPreview>(
+    `${getArtifactDownloadUrl(runId, artifactPath)}?preview=true`
+  );
 }
 
 /** Get the active or completed state of a run. */

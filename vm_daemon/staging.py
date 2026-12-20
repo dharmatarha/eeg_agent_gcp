@@ -17,6 +17,7 @@ from vm_daemon.archive_guard import (
 _SIBLING_SIDECAR_EXTENSIONS = {
     ".vhdr": (".vmrk", ".eeg"),
     ".set": (".fdt",),
+    ".cdt": (".dpa", ".cef", ".ceo"),
 }
 
 
@@ -83,11 +84,14 @@ def stage_in_dataset(
     *,
     scratch_root: str,
     run_id: str,
-    dataset_rel_path: str,
-    gcs_data_bucket: str,
+    dataset_rel_path: str = "",
+    gcs_data_bucket: str = "",
     gcs_data_prefix: str = "datasets",
     extract_archive: bool = True,
     clean_existing: bool = True,
+    reference_derivative_run_ids: Optional[list[str]] = None,
+    output_bucket: Optional[str] = None,
+    skip_raw_dataset: bool = False,
     max_archive_extract_bytes: int = 20 * 1024 * 1024 * 1024,
     max_archive_files: int = 50000,
     sandbox_uid: int = 1000,
@@ -96,23 +100,30 @@ def stage_in_dataset(
 ) -> dict[str, Any]:
     """
     Download only the selected file, sibling sidecars, archive, or dataset directory from GCS
-    into `<scratch_root>/data` and prepare `<scratch_root>/output/<run_id>`.
+    into `<scratch_root>/data`, optionally stage parent run derivatives into
+    `<scratch_root>/derivatives/<ref_id>`, and prepare `<scratch_root>/output/<run_id>`.
     """
     clean_run_id = _validate_run_id(run_id)
-    clean_rel = validate_upload_relative_path(dataset_rel_path)
-    if not gcs_data_bucket or not gcs_data_bucket.strip():
-        raise ValueError("gcs_data_bucket is required for /stage-in.")
+    if not skip_raw_dataset:
+        clean_rel = validate_upload_relative_path(dataset_rel_path)
+        if not gcs_data_bucket or not gcs_data_bucket.strip():
+            raise ValueError("gcs_data_bucket is required for /stage-in.")
+    else:
+        clean_rel = ""
 
     data_root = os.path.join(scratch_root, "data")
+    derivatives_root = os.path.join(scratch_root, "derivatives")
     output_root = os.path.join(scratch_root, "output")
     tmp_root = os.path.join(scratch_root, "tmp")
 
     os.makedirs(data_root, exist_ok=True)
+    os.makedirs(derivatives_root, exist_ok=True)
     os.makedirs(output_root, exist_ok=True)
     os.makedirs(tmp_root, exist_ok=True)
 
     if clean_existing:
         _clear_dir_contents(data_root)
+        _clear_dir_contents(derivatives_root)
 
     run_output_dir = os.path.join(output_root, clean_run_id)
     os.makedirs(run_output_dir, exist_ok=True)
@@ -120,13 +131,50 @@ def stage_in_dataset(
     _best_effort_chown(run_output_dir, sandbox_uid, sandbox_gid)
 
     client = storage_client or get_default_gcs_client()
+    staged_files: list[str] = []
+    staged_derivatives: list[str] = []
+    total_bytes = 0
+    container_data_path = "/mnt/data"
+
+    # Optional parent run derivatives staging (for `followup_derivatives` runs)
+    ref_ids = [r.strip() for r in (reference_derivative_run_ids or []) if isinstance(r, str) and r.strip()]
+    if ref_ids and output_bucket and output_bucket.strip():
+        out_bucket = client.bucket(output_bucket.strip())
+        for ref_id in ref_ids:
+            clean_ref = _validate_run_id(ref_id)
+            ref_prefix = f"output/{clean_ref}/"
+            ref_dest_root = os.path.join(derivatives_root, clean_ref)
+            os.makedirs(ref_dest_root, exist_ok=True)
+            _confine_path(derivatives_root, ref_dest_root)
+            for blob in out_bucket.list_blobs(prefix=ref_prefix):
+                blob_name = getattr(blob, "name", "") or ""
+                if not blob_name.startswith(ref_prefix) or blob_name.endswith("/"):
+                    continue
+                rel_art = blob_name[len(ref_prefix) :]
+                clean_art = validate_upload_relative_path(rel_art)
+                dest_art = os.path.join(ref_dest_root, *clean_art.split("/"))
+                os.makedirs(os.path.dirname(dest_art), exist_ok=True)
+                _confine_path(ref_dest_root, dest_art)
+                blob.download_to_filename(dest_art)
+                total_bytes += os.path.getsize(dest_art) if os.path.exists(dest_art) else 0
+                staged_derivatives.append(f"{clean_ref}/{clean_art}")
+            _best_effort_chown(ref_dest_root, sandbox_uid, sandbox_gid)
+
+    if skip_raw_dataset:
+        return {
+            "run_id": clean_run_id,
+            "staged_files": [],
+            "staged_derivatives": sorted(staged_derivatives),
+            "total_bytes": total_bytes,
+            "container_data_path": f"/mnt/derivatives/{_validate_run_id(ref_ids[0])}" if ref_ids else "/mnt/derivatives",
+            "output_dir": run_output_dir,
+        }
+
     bucket = client.bucket(gcs_data_bucket.strip())
     clean_prefix = (gcs_data_prefix or "").strip().strip("/")
     exact_key = f"{clean_prefix}/{clean_rel}" if clean_prefix else clean_rel
 
     exact_blob = bucket.blob(exact_key)
-    staged_files: list[str] = []
-    total_bytes = 0
 
     if exact_blob.exists():
         if extract_archive and is_supported_archive(clean_rel):
@@ -227,6 +275,7 @@ def stage_in_dataset(
     return {
         "run_id": clean_run_id,
         "staged_files": sorted(staged_files),
+        "staged_derivatives": sorted(staged_derivatives),
         "total_bytes": total_bytes,
         "container_data_path": container_data_path,
         "output_dir": run_output_dir,

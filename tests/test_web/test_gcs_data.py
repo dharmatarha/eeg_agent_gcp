@@ -215,3 +215,44 @@ def test_validation_precedes_gcs_client_and_signing_kwargs_modes(monkeypatch):
         "service_account_email": "control-plane@proj.iam.gserviceaccount.com",
         "access_token": "ya29.gce",
     }
+
+
+def test_generate_upload_urls_overwrite_conflict_guard():
+    from src.web.gcs_data import DatasetConflictError
+
+    existing = {"datasets/study01/sub-01.fif"}
+
+    class _Blob:
+        def __init__(self, name: str):
+            self.name = name
+
+        def exists(self) -> bool:
+            return self.name in existing
+
+        def generate_signed_url(self, **_kwargs):
+            return f"https://signed.example/{self.name}"
+
+    bucket = SimpleNamespace(blob=lambda name: _Blob(name))
+    client = SimpleNamespace(bucket=lambda _name: bucket)
+    creds = SimpleNamespace(valid=True, token="tok", service_account_email="sa@proj.iam.gserviceaccount.com")
+
+    with pytest.raises(DatasetConflictError) as exc_info:
+        generate_upload_urls(
+            bucket_name="my-bucket",
+            dataset_prefix="study01",
+            files=[{"relative_path": "sub-01.fif", "size_bytes": 100}],
+            allow_overwrite=False,
+            client=client,
+            credentials=creds,
+        )
+    assert exc_info.value.conflicting_paths == ["study01/sub-01.fif"]
+
+    allowed = generate_upload_urls(
+        bucket_name="my-bucket",
+        dataset_prefix="study01",
+        files=[{"relative_path": "sub-01.fif", "size_bytes": 100}],
+        allow_overwrite=True,
+        client=client,
+        credentials=creds,
+    )
+    assert len(allowed["uploads"]) == 1

@@ -18,6 +18,8 @@ import { RunSummaryCard } from "@/components/run-summary-card";
 import { deleteRun, getAuthConfig, renameRun } from "@/lib/api";
 import { CodeTrace } from "@/components/code-trace";
 import { PlotGallery } from "@/components/plot-gallery";
+import { ArtifactsPanel } from "@/components/artifacts-panel";
+import { getArtifactDownloadUrl } from "@/lib/api";
 import {
   MessageSquare,
   Terminal,
@@ -29,6 +31,9 @@ import {
   Check,
   X,
   Trash2,
+  FolderOpen,
+  Download,
+  ShieldAlert,
 } from "lucide-react";
 
 // Phase badge styling
@@ -41,6 +46,10 @@ const phaseBadge: Record<string, { label: string; color: string }> = {
   awaiting_hitl: {
     label: "Awaiting Review",
     color: "bg-amber-500/20 text-amber-400 animate-pulse",
+  },
+  queued: {
+    label: "Queued for VM",
+    color: "bg-sky-500/20 text-sky-300 animate-pulse",
   },
   executor: { label: "Executing", color: "bg-purple-500/20 text-purple-400" },
   critic: { label: "Reviewing", color: "bg-cyan-500/20 text-cyan-400" },
@@ -80,13 +89,15 @@ function SessionContent() {
     referenceRunName,
     referenceRunNames,
     reuseMode,
+    privacyNotice,
+    dismissPrivacyNotice,
     setRunName,
     setRunSummary,
     setIsTemplate,
   } = useEegSession();
   const effectiveRunId = sessionRunId || routeRunId;
   const [activeTab, setActiveTab] = useState<
-    "summary" | "chat" | "code" | "plots" | "report"
+    "summary" | "chat" | "code" | "plots" | "files" | "report"
   >("chat");
   const [sidebarRefreshKey, setSidebarRefreshKey] = useState(0);
   const [isEditingName, setIsEditingName] = useState(false);
@@ -95,8 +106,16 @@ function SessionContent() {
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [requiresAdminKey, setRequiresAdminKey] = useState(false);
   const [canDelete, setCanDelete] = useState(true);
+  const [isAdminUser, setIsAdminUser] = useState(false);
+  const [currentUserEmail, setCurrentUserEmail] = useState<string | null>(null);
   const [adminKey, setAdminKey] = useState("");
   const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const canMutate =
+    isAdminUser ||
+    !currentUserEmail ||
+    !runCreatedBy ||
+    currentUserEmail.toLowerCase() === runCreatedBy.toLowerCase();
 
   const lastStatusMessage = [...messages]
     .reverse()
@@ -116,6 +135,8 @@ function SessionContent() {
       .then((cfg) => {
         setRequiresAdminKey(cfg.delete_requires_admin_key);
         setCanDelete(cfg.is_admin !== false || cfg.delete_requires_admin_key);
+        setIsAdminUser(cfg.is_admin === true);
+        setCurrentUserEmail(cfg.current_user_email ?? null);
       })
       .catch(() => {});
   }, []);
@@ -250,14 +271,19 @@ function SessionContent() {
                 </h1>
                 <button
                   type="button"
+                  disabled={!canMutate}
                   onClick={() => {
                     setDraftName(runName || "");
                     setNameError(null);
                     setIsEditingName(true);
                   }}
-                  title="Rename run"
+                  title={
+                    canMutate
+                      ? "Rename run"
+                      : "Only the run creator or an administrator can rename this run"
+                  }
                   aria-label="Rename run"
-                  className="p-1 rounded text-slate-500 hover:text-indigo-300 hover:bg-white/5 transition-colors cursor-pointer"
+                  className="p-1 rounded text-slate-500 hover:text-indigo-300 hover:bg-white/5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   <Pencil className="w-3.5 h-3.5" />
                 </button>
@@ -274,7 +300,13 @@ function SessionContent() {
           {!isFinished ? (
             <button
               onClick={handleCancel}
-              className="text-xs px-3 py-1.5 rounded-lg bg-red-600/20 text-red-400 hover:bg-red-600/30 border border-red-500/30 transition-all font-medium cursor-pointer"
+              disabled={!canMutate}
+              title={
+                canMutate
+                  ? "Cancel run"
+                  : "Only the run creator or an administrator can cancel this run"
+              }
+              className="text-xs px-3 py-1.5 rounded-lg bg-red-600/20 text-red-400 hover:bg-red-600/30 border border-red-500/30 transition-all font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               Cancel
             </button>
@@ -332,6 +364,23 @@ function SessionContent() {
                 Confirm Delete
               </button>
             </div>
+          </div>
+        )}
+
+        {privacyNotice && (
+          <div className="border-b border-amber-500/25 bg-amber-950/35 px-6 py-2.5 flex items-start justify-between gap-3 text-xs text-amber-200">
+            <div className="flex items-start gap-2 min-w-0">
+              <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <span>{privacyNotice}</span>
+            </div>
+            <button
+              type="button"
+              onClick={dismissPrivacyNotice}
+              aria-label="Dismiss privacy notice"
+              className="p-0.5 rounded hover:bg-white/10 text-amber-300 shrink-0 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
         )}
 
@@ -413,6 +462,19 @@ function SessionContent() {
               )}
             </button>
 
+            {/* Files Tab */}
+            <button
+              onClick={() => setActiveTab("files")}
+              className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold uppercase tracking-wider transition-all duration-200 border whitespace-nowrap focus:outline-none focus-visible:ring-1 focus-visible:ring-indigo-400/50 cursor-pointer ${
+                activeTab === "files"
+                  ? "bg-sky-500/10 text-sky-400 border-sky-500/20 shadow-[0_0_12px_rgba(14,165,233,0.15)]"
+                  : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/40 border-transparent"
+              }`}
+            >
+              <FolderOpen className="w-4 h-4" />
+              Files
+            </button>
+
             {/* Final Report Tab */}
             <button
               onClick={() => {
@@ -457,6 +519,7 @@ function SessionContent() {
                 codeCount={codeBlocks.filter((b) => !b.metadata?.error).length}
                 plotCount={plots.length}
                 isTemplate={isTemplate}
+                canMutate={canMutate}
                 referenceRunId={referenceRunId}
                 referenceRunIds={referenceRunIds}
                 referenceRunName={referenceRunName}
@@ -482,6 +545,26 @@ function SessionContent() {
 
           {activeTab === "code" && (
             <div className="h-full overflow-y-auto p-6 space-y-4 max-w-5xl mx-auto">
+              {codeBlocks.length > 0 && isFinished && (
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <a
+                    href={getArtifactDownloadUrl(effectiveRunId, "analysis_pipeline.py")}
+                    download="analysis_pipeline.py"
+                    className="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-slate-200 border border-white/10 transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Download .py
+                  </a>
+                  <a
+                    href={getArtifactDownloadUrl(effectiveRunId, "analysis_notebook.ipynb")}
+                    download="analysis_notebook.ipynb"
+                    className="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-slate-200 border border-white/10 transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Download .ipynb
+                  </a>
+                </div>
+              )}
               {codeBlocks.length === 0 ? (
                 <div className="flex flex-col items-center justify-center h-64 text-slate-500 text-sm space-y-3">
                   <div
@@ -548,6 +631,12 @@ function SessionContent() {
                   <span>{lastStatusMessage.content}</span>
                 </div>
               )}
+            </div>
+          )}
+
+          {activeTab === "files" && (
+            <div className="h-full overflow-y-auto p-6 max-w-5xl mx-auto">
+              <ArtifactsPanel key={effectiveRunId} runId={effectiveRunId} />
             </div>
           )}
 

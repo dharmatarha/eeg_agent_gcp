@@ -8,7 +8,11 @@ from src.tools.reference_run_reader import (
     format_reference_run_for_prompt,
     load_confined_reference_memory,
 )
-from src.utils.llm_output import normalize_llm_text, parse_critic_verdict
+from src.utils.llm_output import (
+    classify_planner_output,
+    normalize_llm_text,
+    parse_critic_verdict,
+)
 from src.web.db import is_postgres_target
 from src.web.storage import (
     decode_base64_image,
@@ -94,22 +98,27 @@ def get_default_checkpointer(db_path: str | None = None):
 
 def close_default_checkpointer(db_path: str | None = None) -> None:
     """Close and evict cached checkpointer connection(s) / connection pool(s)."""
+    def _safe_close(resource: Any, saver: Any) -> None:
+        lock = getattr(saver, "lock", None)
+        try:
+            if lock is not None:
+                with lock:
+                    resource.close()
+            else:
+                resource.close()
+        except Exception:
+            pass
+
     with _CHECKPOINTER_LOCK:
         if db_path is not None:
             norm_path = db_path.strip() if is_postgres_target(db_path) else os.path.abspath(db_path)
             entry = _DEFAULT_CHECKPOINTER_CACHE.pop(norm_path, None)
             if entry is not None:
-                try:
-                    entry[0].close()
-                except Exception:
-                    pass
+                _safe_close(entry[0], entry[1])
             return
 
-        for resource, _ in list(_DEFAULT_CHECKPOINTER_CACHE.values()):
-            try:
-                resource.close()
-            except Exception:
-                pass
+        for resource, saver in list(_DEFAULT_CHECKPOINTER_CACHE.values()):
+            _safe_close(resource, saver)
         _DEFAULT_CHECKPOINTER_CACHE.clear()
 
 def extract_tool_trace(messages):
@@ -324,8 +333,9 @@ def planner_node(state: AgentState, config=None):
             
         last_msg = result["messages"][-1]
         final_message = last_msg.content
-        plan_str = normalize_content(final_message)
+        plan_kind, plan_str = classify_planner_output(final_message)
         last_plan_len = len(plan_str.strip())
+        min_plan_len = 60 if plan_kind == "needs_clarification" else 100
 
         # Check metadata for malformed finish reason
         metadata = getattr(last_msg, "response_metadata", {}) or {}
@@ -335,19 +345,22 @@ def planner_node(state: AgentState, config=None):
         is_malformed = (
             finish_reason == "MALFORMED_FUNCTION_CALL" or
             plan_str.strip() == "}" or
-            last_plan_len < 100 or
+            last_plan_len < min_plan_len or
             last_plan_len > 25000 or
             detect_repetition(plan_str)
         )
         
         if not is_malformed:
-            logger.info("Planner Node: Plan generation completed successfully on attempt %d.", attempt)
+            logger.info(
+                "Planner Node: Plan generation completed successfully on attempt %d (plan_kind=%s).",
+                attempt, plan_kind,
+            )
             last_valid = True
             break
         else:
             logger.warning(
-                "Planner Node: Attempt %d produced malformed plan (finish_reason: %s, len: %d). Plan snippet: %s",
-                attempt, finish_reason, len(plan_str), repr(plan_str[:50])
+                "Planner Node: Attempt %d produced malformed plan (finish_reason: %s, len: %d, kind: %s). Plan snippet: %s",
+                attempt, finish_reason, len(plan_str), plan_kind, repr(plan_str[:50])
             )
 
     if not last_valid:
@@ -365,9 +378,11 @@ def planner_node(state: AgentState, config=None):
     rag_history = []
     if result and "messages" in result:
         rag_history, _ = extract_tool_trace(result["messages"])
-        
+
+    final_plan_kind, final_plan_text = classify_planner_output(final_message)
     output_state = {
-        "analysis_plan": normalize_content(final_message),
+        "analysis_plan": final_plan_text,
+        "plan_kind": final_plan_kind,
         "rag_history": rag_history,
         "planner_feedback": ""
     }
@@ -547,12 +562,16 @@ def executor_node(state: AgentState, config=None):
         len(images)
     )
     current_errors = state.get("error_count", 0)
+    from src.utils.sandbox_env import get_static_sandbox_capabilities
+
+    live_env = _get_sandbox_runtime_info(cache_only=True) or get_static_sandbox_capabilities()
     return {
         "execution_logs": logs,
         "generated_plots": images,
         "error_count": current_errors + 1 if error_occurred else current_errors,
         "rag_history": rag_history,
-        "executed_code_blocks": executed_code_blocks
+        "executed_code_blocks": executed_code_blocks,
+        "runtime_env": live_env,
     }
 
 

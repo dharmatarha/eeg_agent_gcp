@@ -21,6 +21,7 @@ ExecStart=/usr/bin/docker run --rm --name eeg-sandbox \
   -e MPLBACKEND=Agg \
   -e MNE_DATA=/opt/mne_data \
   -v /scratch/data:/mnt/data:ro \
+  -v /scratch/derivatives:/mnt/derivatives:ro \
   -v /scratch/output:/output:rw \
   ${SANDBOX_IMAGE_URI}
 ExecStop=/usr/bin/docker stop -t 10 eeg-sandbox

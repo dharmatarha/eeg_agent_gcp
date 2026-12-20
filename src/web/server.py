@@ -13,10 +13,13 @@ Supports one active run at a time (single-session design).
 
 import ast
 import asyncio
+import csv
 import inspect
+import io
 import json
 import logging
 import os
+import posixpath
 import shutil
 import sys
 import threading
@@ -30,11 +33,11 @@ from urllib.parse import quote
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
 from src.graph.workflow import build_workflow, close_default_checkpointer
-from src.tools.jupyter_exec import set_runtime_gateway_host
+from src.tools.jupyter_exec import CURRENT_RUN_ID, set_runtime_gateway_host
 from src.tools.metadata_extractor import metadata_extractor
 from src.utils.logging_config import setup_logging
 from src.utils.path_resolver import scan_non_bids_directory, to_container_data_path
@@ -47,16 +50,19 @@ from src.web.finalize import (
 from src.web.auth import (
     get_iap_admin_emails,
     is_admin_authorized,
+    is_owner_or_admin,
     resolve_authenticated_user,
 )
 from src.web.storage import (
     GcsArtifactStore,
     LocalArtifactStore,
     RunArtifactStore,
+    _validate_rel_path as _validate_storage_rel_path,
     _validate_run_id as _validate_storage_run_id,
     clear_uploaded_plot_cache,
     decode_base64_image,
     get_artifact_store,
+    infer_artifact_content_type,
     is_gcs_output_enabled,
     make_iteration_plot_filename,
     make_plot_artifact_ref,
@@ -64,6 +70,7 @@ from src.web.storage import (
     record_uploaded_plot,
 )
 from src.web.gcs_data import (
+    DatasetConflictError,
     MAX_UPLOAD_BATCH_FILES,
     generate_upload_urls,
     get_gcs_data_bucket,
@@ -78,6 +85,7 @@ from src.web.db import (
     update_run_name,
     update_run_summary,
     update_run_template,
+    update_run_study_tag,
     update_run_reference_lineage,
     resolve_run_id,
     search_runs,
@@ -176,9 +184,9 @@ class AgentProgressCallbackHandler(BaseCallbackHandler):
         **kwargs: Any,
     ) -> None:
         phase_str = "executor"
-        global active_run
-        if active_run and active_run["run_id"] == self.run_id:
-            phase = active_run["phase"]
+        target = _get_active_run(self.run_id)
+        if target:
+            phase = target["phase"]
             phase_str = phase.value if hasattr(phase, "value") else str(phase)
 
         message = "🤖 AI is generating thoughts and code..."
@@ -229,9 +237,9 @@ class AgentProgressCallbackHandler(BaseCallbackHandler):
             msg = f"Executing tool: {name}..."
 
         phase_str = "executor"
-        global active_run
-        if active_run and active_run["run_id"] == self.run_id:
-            phase = active_run["phase"]
+        target = _get_active_run(self.run_id)
+        if target:
+            phase = target["phase"]
             phase_str = phase.value if hasattr(phase, "value") else str(phase)
 
         self._broadcast({
@@ -253,9 +261,9 @@ class AgentProgressCallbackHandler(BaseCallbackHandler):
         name, input_str = tool_info
 
         phase_str = "executor"
-        global active_run
-        if active_run and active_run["run_id"] == self.run_id:
-            phase = active_run["phase"]
+        target = _get_active_run(self.run_id)
+        if target:
+            phase = target["phase"]
             phase_str = phase.value if hasattr(phase, "value") else str(phase)
 
         if name == "stateful_jupyter_exec":
@@ -377,13 +385,13 @@ class AgentProgressCallbackHandler(BaseCallbackHandler):
     ) -> None:
         meta = kwargs.get("metadata") or {}
         node_name = meta.get("langgraph_node") or (serialized or {}).get("name")
-        global active_run
-        if not active_run or active_run["run_id"] != self.run_id:
+        target = _get_active_run(self.run_id)
+        if not target:
             return
         if node_name == "critic":
             self.saw_chain_events = True
-            if active_run.get("phase") != RunPhase.REVIEWING:
-                active_run["phase"] = RunPhase.REVIEWING
+            if target.get("phase") != RunPhase.REVIEWING:
+                target["phase"] = RunPhase.REVIEWING
                 self._broadcast({
                     "type": "status",
                     "phase": RunPhase.REVIEWING.value,
@@ -396,8 +404,8 @@ class AgentProgressCallbackHandler(BaseCallbackHandler):
             self.iter_blocks_streamed = 0
             self.iter_plots_streamed = 0
             self.iter_streamed_plots = []
-            if active_run.get("phase") != RunPhase.EXECUTING:
-                active_run["phase"] = RunPhase.EXECUTING
+            if target.get("phase") != RunPhase.EXECUTING:
+                target["phase"] = RunPhase.EXECUTING
 
 # ---------------------------------------------------------------------------
 # Initialization & Paths
@@ -448,60 +456,61 @@ def _get_data_dir() -> str:
 
 async def _flush_active_run_on_shutdown() -> None:
     """Best-effort graceful flush of active Phase 3 work on Cloud Run SIGTERM."""
-    run = active_run
-    if not run:
-        return
-    phase = run.get("phase")
-    if phase not in (RunPhase.EXECUTING, RunPhase.REVIEWING, RunPhase.FINALIZING):
-        return
-    run_id = run.get("run_id")
-    if not run_id:
-        return
-    logger.warning("SIGTERM shutdown received during %s for active run %s; flushing partial state.", phase, run_id)
-    cancel_ev = run.get("cancel_event")
-    if cancel_ev is not None:
-        cancel_ev.set()
-    try:
-        await asyncio.to_thread(
-            _persist_partial_run_artifacts,
-            run.get("graph_app"),
-            run_id,
-            run.get("callback_handler"),
-        )
-    except Exception as exc:
-        logger.warning("Shutdown partial artifact flush failed for %s: %s", run_id, exc)
-    try:
-        await asyncio.to_thread(
-            update_run_status,
-            _get_db_target(),
-            run_id,
-            RunPhase.FAILED.value,
-            failure_reason="cloud_run_instance_shutdown",
-        )
-    except Exception as exc:
-        logger.warning("Shutdown status update failed for %s: %s", run_id, exc)
-
-    vm_ctrl = run.get("vm_controller")
-    vm_ip = run.get("staged_vm_ip")
-    if vm_ctrl is not None and vm_ip:
-        gcs_out = os.environ.get("GCS_OUTPUT_BUCKET", "").strip() or None
+    candidates = list(active_runs.values())
+    if active_run and active_run.get("run_id") not in active_runs:
+        candidates.append(active_run)
+    for run in candidates:
+        phase = run.get("phase")
+        if phase not in (RunPhase.EXECUTING, RunPhase.REVIEWING, RunPhase.FINALIZING):
+            continue
+        run_id = run.get("run_id")
+        if not run_id:
+            continue
+        logger.warning("SIGTERM shutdown received during %s for active run %s; flushing partial state.", phase, run_id)
+        cancel_ev = run.get("cancel_event")
+        if cancel_ev is not None:
+            cancel_ev.set()
         try:
-            await asyncio.wait_for(
-                asyncio.to_thread(
-                    vm_ctrl.stage_out,
-                    vm_ip,
-                    run_id,
-                    gcs_out,
-                    "output",
-                    bool(gcs_out),
-                    True,
-                    True,
-                    True,
-                ),
-                timeout=6.0,
+            await asyncio.to_thread(
+                _persist_partial_run_artifacts,
+                run.get("graph_app"),
+                run_id,
+                run.get("callback_handler"),
             )
         except Exception as exc:
-            logger.warning("Shutdown /stage-out best-effort flush failed for %s: %s", run_id, exc)
+            logger.warning("Shutdown partial artifact flush failed for %s: %s", run_id, exc)
+        try:
+            await asyncio.to_thread(
+                update_run_status,
+                _get_db_target(),
+                run_id,
+                RunPhase.FAILED.value,
+                failure_reason="cloud_run_instance_shutdown",
+            )
+        except Exception as exc:
+            logger.warning("Shutdown status update failed for %s: %s", run_id, exc)
+
+        vm_ctrl = run.get("vm_controller")
+        vm_ip = run.get("staged_vm_ip")
+        if vm_ctrl is not None and vm_ip:
+            gcs_out = os.environ.get("GCS_OUTPUT_BUCKET", "").strip() or None
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(
+                        vm_ctrl.stage_out,
+                        vm_ip,
+                        run_id,
+                        gcs_out,
+                        "output",
+                        bool(gcs_out),
+                        True,
+                        True,
+                        True,
+                    ),
+                    timeout=6.0,
+                )
+            except Exception as exc:
+                logger.warning("Shutdown /stage-out best-effort flush failed for %s: %s", run_id, exc)
 
 
 @asynccontextmanager
@@ -522,6 +531,20 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         await _flush_active_run_on_shutdown()
+        pending_tasks = []
+        for entry in _all_active_runs():
+            t = entry.get("task")
+            if t is not None and hasattr(t, "done") and not t.done():
+                t.cancel()
+                pending_tasks.append(t)
+        if pending_tasks:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending_tasks, return_exceptions=True),
+                    timeout=3.0,
+                )
+            except asyncio.TimeoutError:
+                pass
         close_default_checkpointer()
         close_db_pools()
 
@@ -549,16 +572,84 @@ app.add_middleware(
 )
 
 # EEG file extensions we surface in the browser
-EEG_EXTENSIONS = {".fif", ".set", ".edf", ".bdf", ".vhdr"}
+EEG_EXTENSIONS = {".fif", ".set", ".edf", ".bdf", ".vhdr", ".cnt", ".cdt", ".xdf", ".mff"}
 MAX_EVENT_LOG_PLOT_BYTES = 32 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
-# Single-session state
+# Concurrent Phase 0–2 planning registry + FIFO Phase 3 VM execution queue
 # ---------------------------------------------------------------------------
 
-active_run: Optional[dict] = None  # Holds run metadata while a graph is executing
+active_run: Optional[dict] = None  # Legacy alias synced for backward compatibility
+active_runs: dict[str, dict] = {}
+MAX_CONCURRENT_PLANNING_RUNS = max(
+    1, int(os.environ.get("MAX_CONCURRENT_PLANNING_RUNS", "8"))
+)
 _active_run_lock = asyncio.Lock()
+_vm_execution_locks: dict[int, asyncio.Lock] = {}
+_vm_execution_lock = asyncio.Lock()
+_vm_execution_queue: list[str] = []
+
+
+def _get_vm_execution_lock() -> asyncio.Lock:
+    """Return the VM execution lock bound to the active running event loop."""
+    loop = asyncio.get_running_loop()
+    lock = _vm_execution_locks.get(id(loop))
+    if lock is None:
+        lock = asyncio.Lock()
+        _vm_execution_locks[id(loop)] = lock
+    return lock
+
+
+def _get_active_run(run_id: str) -> Optional[dict]:
+    """Look up an active run in `active_runs`, falling back to legacy patched `active_run`."""
+    if not run_id:
+        return None
+    found = active_runs.get(run_id)
+    if found is not None:
+        return found
+    if active_run and active_run.get("run_id") == run_id:
+        return active_run
+    return None
+
+
+def _all_active_runs() -> list[dict]:
+    items = list(active_runs.values())
+    if active_run and active_run.get("run_id") not in active_runs:
+        items.append(active_run)
+    return items
+
+
+def _sync_legacy_active_run() -> None:
+    """Keep module-level `active_run` synced to the VM-executing or most recent run."""
+    global active_run
+    if not active_runs:
+        # Preserve a directly-patched module-level `active_run` (legacy unit tests)
+        return
+    vm_phases = {RunPhase.EXECUTING, RunPhase.REVIEWING, RunPhase.FINALIZING}
+    for entry in active_runs.values():
+        if entry.get("phase") in vm_phases:
+            active_run = entry
+            return
+    active_run = list(active_runs.values())[-1]
+
+
+def _register_active_run(run_id: str, run: dict) -> None:
+    active_runs[run_id] = run
+    _sync_legacy_active_run()
+
+
+def _unregister_active_run(run_id: str) -> None:
+    global active_run
+    active_runs.pop(run_id, None)
+    if run_id in _vm_execution_queue:
+        try:
+            _vm_execution_queue.remove(run_id)
+        except ValueError:
+            pass
+    if active_run and active_run.get("run_id") == run_id:
+        active_run = None
+        _sync_legacy_active_run()
 
 
 def _prepare_run_kernel() -> None:
@@ -595,6 +686,7 @@ class RunPhase(str, Enum):
     INGEST = "ingest"
     PLANNING = "planner"
     AWAITING_HITL = "awaiting_hitl"
+    QUEUED = "queued"
     EXECUTING = "executor"
     REVIEWING = "critic"
     FINALIZING = "finalizing"
@@ -609,7 +701,7 @@ class RunPhase(str, Enum):
 
 class CreateRunRequest(BaseModel):
     data_path: str = Field(
-        ..., description="Path relative to the data/ directory (e.g. 'sample.fif')"
+        "", description="Path relative to the data/ directory (e.g. 'sample.fif'); optional for followup_derivatives"
     )
     directive: str = Field(
         ..., description="High-level analysis directive"
@@ -620,12 +712,15 @@ class CreateRunRequest(BaseModel):
     reference_run_ids: Optional[list[str]] = Field(
         None, description="Optional list of up to 3 reference run IDs or names"
     )
-    reuse_mode: Literal["adapt_to_dataset", "strict_replicate"] = Field(
+    reuse_mode: Literal["adapt_to_dataset", "strict_replicate", "followup_derivatives"] = Field(
         "adapt_to_dataset",
-        description="Whether to adapt parameters to the new dataset or strictly replicate compatible settings",
+        description="Whether to adapt parameters, strictly replicate, or chain from parent run derivatives",
     )
     name: Optional[str] = Field(
         None, description="Optional human-readable name for the run"
+    )
+    study_tag: Optional[str] = Field(
+        None, description="Optional study/project grouping tag"
     )
 
 
@@ -639,12 +734,16 @@ class CreateRunResponse(BaseModel):
     reference_run_id: Optional[str] = None
     reference_run_ids: list[str] = []
     reuse_mode: str = "adapt_to_dataset"
+    study_tag: Optional[str] = None
 
 
 class UpdateRunRequest(BaseModel):
     name: Optional[str] = Field(None, description="New name for the run (or empty/null to clear)")
     is_template: Optional[bool] = Field(
         None, description="Pin or unpin this run as a reusable protocol template"
+    )
+    study_tag: Optional[str] = Field(
+        None, description="Optional study/project tag (empty/null to clear)"
     )
 
 
@@ -685,6 +784,9 @@ class UploadFileSpec(BaseModel):
 class UploadUrlsRequest(BaseModel):
     dataset_prefix: Optional[str] = Field(
         None, description="Optional top-level folder prefix for uploaded files"
+    )
+    allow_overwrite: bool = Field(
+        False, description="Allow overwriting existing GCS dataset objects"
     )
     files: list[UploadFileSpec] = Field(
         ...,
@@ -964,12 +1066,20 @@ def _extract_metadata(data_path: str, container_data_path: str) -> tuple[str, bo
         if desc_exists or has_sub_dirs:
             is_bids = True
 
+    from src.utils.archive_peek import is_archive_path, peek_archive_dataset
+
+    if os.path.isfile(data_path) and is_archive_path(data_path):
+        logger.info("Archive detected at %s. Running zero-VM selective archive peek...", data_path)
+        rel_archive = os.path.relpath(data_path, os.path.realpath(_get_data_dir())).replace("\\", "/")
+        peek = peek_archive_dataset(data_path, rel_archive)
+        return peek["metadata_json"], bool(peek["is_bids"])
+
     if is_bids:
         logger.info("BIDS dataset detected at %s. Invoking bids_inspector...", data_path)
         from src.tools.bids_inspector import bids_inspector
 
         raw_metadata = bids_inspector.invoke({"bids_root": data_path})
-    elif os.path.isdir(data_path):
+    elif os.path.isdir(data_path) and not data_path.lower().endswith(".mff"):
         logger.info("Directory detected at %s. Scanning contents recursively...", data_path)
         raw_metadata = scan_non_bids_directory(
             data_path,
@@ -1044,6 +1154,18 @@ async def create_data_upload_urls(req: UploadUrlsRequest):
             [f.model_dump() for f in req.files],
             dataset_prefix=req.dataset_prefix,
             prefix=get_gcs_data_prefix(),
+            allow_overwrite=req.allow_overwrite,
+        )
+    except DatasetConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": (
+                    f"{len(exc.conflicting_paths)} file(s) already exist in GCS. "
+                    "Confirm overwrite to replace them."
+                ),
+                "conflicting_paths": exc.conflicting_paths,
+            },
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -1087,10 +1209,18 @@ async def list_runs(
     approved_only: bool = Query(False, description="Only return critic-approved runs"),
     templates_only: Optional[bool] = Query(None, description="Only return runs pinned as protocol templates"),
     created_by: Optional[str] = Query(None, description="Filter runs by creator email (IAP identity)"),
+    study_tag: Optional[str] = Query(None, description="Filter runs by study/project tag"),
 ):
     """List and search past completed and active runs from the database."""
     db_target = _get_db_target()
-    if q is None and status is None and not approved_only and not templates_only and created_by is None:
+    if (
+        q is None
+        and status is None
+        and not approved_only
+        and not templates_only
+        and created_by is None
+        and study_tag is None
+    ):
         runs = await asyncio.to_thread(list_runs_db, db_target)
     else:
         runs = await asyncio.to_thread(
@@ -1101,6 +1231,7 @@ async def list_runs(
             approved_only=approved_only,
             created_by=created_by,
             templates_only=bool(templates_only),
+            study_tag=study_tag,
         )
     return JSONResponse(content={"runs": runs})
 
@@ -1159,14 +1290,13 @@ async def _close_run_websockets(run: dict, code: int = 1000) -> None:
 
 
 async def _cancel_active_run(run_id: str, reason: str = "Run cancelled by user.") -> Optional[str]:
-    """Cancel the active run (accepts run_id or run name), notify observers, and clear lock."""
-    global active_run
+    """Cancel an active run (accepts run_id or run name), notify observers, and release its slot."""
     db_target = _get_db_target()
     resolved_id = await asyncio.to_thread(resolve_run_id, db_target, run_id) or run_id
-    if not active_run or active_run["run_id"] != resolved_id:
+    run = _get_active_run(resolved_id)
+    if not run:
         return None
 
-    run = active_run
     run["phase"] = RunPhase.FAILED
     run["cancelled"] = True
     cancel_ev = run.get("cancel_event")
@@ -1205,14 +1335,15 @@ async def _cancel_active_run(run_id: str, reason: str = "Run cancelled by user."
     await _close_run_websockets(run, code=1000)
     if run.get("task"):
         run["task"].cancel()
-    active_run = None
+    _unregister_active_run(resolved_id)
     await asyncio.to_thread(
         update_run_status, db_target, resolved_id, RunPhase.FAILED.value, failure_reason="cancelled"
     )
-    try:
-        asyncio.get_running_loop().create_task(asyncio.to_thread(_cleanup_sandbox_kernel, True))
-    except RuntimeError:
-        pass
+    if run.get("phase") in {RunPhase.EXECUTING, RunPhase.REVIEWING, RunPhase.FINALIZING} or run.get("entered_phase_3"):
+        try:
+            asyncio.get_running_loop().create_task(asyncio.to_thread(_cleanup_sandbox_kernel, True))
+        except RuntimeError:
+            pass
     return resolved_id
 
 
@@ -1271,12 +1402,12 @@ async def run_execution_loop(run_id: str, resume_from_hitl: bool = False):
     Emits events to all connected observers via registered websockets
     and preserves event history in an in-memory event log.
     """
-    global active_run
-    run = active_run
-    if not run or run["run_id"] != run_id:
+    run = _get_active_run(run_id)
+    if not run:
         return
 
     entered_phase_3 = False
+    vm_lock_acquired = False
     kernel_cleaned = False
     staged_out = False
     vm_controller = None
@@ -1287,7 +1418,7 @@ async def run_execution_loop(run_id: str, resume_from_hitl: bool = False):
     db_target = _get_db_target()
 
     async def broadcast_event(event: dict):
-        if not active_run or active_run["run_id"] != run_id:
+        if _get_active_run(run_id) is None:
             return
         await _broadcast_to_run(run, event)
 
@@ -1295,7 +1426,7 @@ async def run_execution_loop(run_id: str, resume_from_hitl: bool = False):
         interval = max(5.0, float(getattr(controller.config, "lease_interval_seconds", 60.0)))
         while True:
             await asyncio.sleep(interval)
-            if not active_run or active_run["run_id"] != run_id:
+            if _get_active_run(run_id) is None:
                 break
             try:
                 await asyncio.to_thread(controller.send_lease, vm_ip, run_id)
@@ -1332,10 +1463,36 @@ async def run_execution_loop(run_id: str, resume_from_hitl: bool = False):
 
             try:
                 logger.info("Run %s: Asynchronously extracting metadata for %s...", run_id, run["data_path"])
-                raw_metadata, _ = await asyncio.to_thread(
+                raw_metadata, detected_is_bids = await asyncio.to_thread(
                     _extract_metadata, run["data_path"], run["container_data_path"]
                 )
                 run["initial_state"]["raw_metadata"] = raw_metadata
+                run["is_bids"] = bool(detected_is_bids or run.get("is_bids"))
+                try:
+                    meta_obj = json.loads(raw_metadata) if isinstance(raw_metadata, str) else {}
+                except Exception:
+                    meta_obj = {}
+                if isinstance(meta_obj, dict):
+                    peek_container = meta_obj.get("container_data_path") or meta_obj.get("bids_root")
+                    if (
+                        isinstance(peek_container, str)
+                        and peek_container.startswith("/mnt/data/")
+                        and os.path.isfile(run["data_path"])
+                        and run["data_path"].lower().endswith((".zip", ".tar.gz", ".tgz"))
+                    ):
+                        run["container_data_path"] = peek_container
+                        run["initial_state"]["data_path"] = peek_container
+                    privacy_msg = str(meta_obj.get("privacy_notice") or "").strip()
+                    if privacy_msg:
+                        run["privacy_notice"] = privacy_msg
+                        run["initial_state"]["privacy_notice"] = privacy_msg
+                        await broadcast_event(
+                            {
+                                "type": "privacy_notice",
+                                "message": privacy_msg,
+                                "redacted_fields": meta_obj.get("redacted_phi_fields") or [],
+                            }
+                        )
             except Exception as e:
                 logger.error("Metadata extraction failed for run %s: %s", run_id, e)
                 await asyncio.to_thread(
@@ -1351,8 +1508,7 @@ async def run_execution_loop(run_id: str, resume_from_hitl: bool = False):
                         "message": f"Metadata extraction failed: {str(e)}",
                     }
                 )
-                if active_run and active_run["run_id"] == run_id:
-                    active_run = None
+                _unregister_active_run(run_id)
                 return
 
             # Build the graph
@@ -1399,13 +1555,19 @@ async def run_execution_loop(run_id: str, resume_from_hitl: bool = False):
                 # Read the state after planner completes
                 state_after_plan = await asyncio.to_thread(graph_app.get_state, config)
                 plan_text = state_after_plan.values.get("analysis_plan", "")
+                plan_kind = state_after_plan.values.get("plan_kind") or "plan_ready"
+                run["plan_kind"] = plan_kind
                 synced_lineage = await asyncio.to_thread(
                     _sync_discovered_lineage_to_db, db_target, run_id, state_after_plan.values
                 )
                 if synced_lineage:
                     run["reference_run_id"], run["reference_run_ids"] = synced_lineage
 
-                await broadcast_event({"type": "plan_ready", "plan": plan_text})
+                await broadcast_event({
+                    "type": "plan_ready",
+                    "plan": plan_text,
+                    "plan_kind": plan_kind,
+                })
 
                 # --- Phase 2: HITL — wait for user decision ---
                 run["hitl_event"].clear()
@@ -1413,7 +1575,11 @@ async def run_execution_loop(run_id: str, resume_from_hitl: bool = False):
                 await asyncio.to_thread(
                     update_run_status, db_target, run_id, RunPhase.AWAITING_HITL.value
                 )
-                await broadcast_event({"type": "hitl_required", "plan": plan_text})
+                await broadcast_event({
+                    "type": "hitl_required",
+                    "plan": plan_text,
+                    "plan_kind": plan_kind,
+                })
             else:
                 skip_initial_plan = False
 
@@ -1421,7 +1587,7 @@ async def run_execution_loop(run_id: str, resume_from_hitl: bool = False):
             await run["hitl_event"].wait()
 
             # Check if cancelled while waiting
-            if not active_run or active_run["run_id"] != run_id:
+            if _get_active_run(run_id) is None or run.get("cancelled"):
                 logger.info("Run %s: Execution aborted during HITL wait.", run_id)
                 return
 
@@ -1502,6 +1668,36 @@ async def run_execution_loop(run_id: str, resume_from_hitl: bool = False):
                 )
                 break
 
+        # FIFO queue: serialize only Phase 3–4 VM execution across concurrent planning runs
+        vm_lock = _get_vm_execution_lock()
+        if vm_lock.locked():
+            if run_id not in _vm_execution_queue:
+                _vm_execution_queue.append(run_id)
+            pos = _vm_execution_queue.index(run_id) + 1
+            run["phase"] = RunPhase.QUEUED
+            await asyncio.to_thread(update_run_status, db_target, run_id, RunPhase.QUEUED.value)
+            await broadcast_event(
+                {
+                    "type": "status",
+                    "phase": RunPhase.QUEUED.value,
+                    "message": f"⏳ Queued for sandbox VM execution (position #{pos})...",
+                    "queue_position": pos,
+                }
+            )
+        await vm_lock.acquire()
+        vm_lock_acquired = True
+        if run_id in _vm_execution_queue:
+            try:
+                _vm_execution_queue.remove(run_id)
+            except ValueError:
+                pass
+        if _get_active_run(run_id) is None or run.get("cancelled"):
+            return
+        CURRENT_RUN_ID.set(run_id)
+        run["phase"] = RunPhase.EXECUTING
+        if run_id in active_runs:
+            _sync_legacy_active_run()
+
         # Wake on-demand Compute Engine sandbox VM & stage dataset ONLY after HITL approval
         vm_controller = _get_vm_controller()
         if vm_controller is not None:
@@ -1524,7 +1720,7 @@ async def run_execution_loop(run_id: str, resume_from_hitl: bool = False):
                 cancel_event=run.get("cancel_event"),
                 on_status=_emit_vm_status,
             )
-            if not active_run or active_run["run_id"] != run_id or run.get("cancelled"):
+            if _get_active_run(run_id) is None or run.get("cancelled"):
                 return
 
             await broadcast_event(
@@ -1540,7 +1736,7 @@ async def run_execution_loop(run_id: str, resume_from_hitl: bool = False):
                 cancel_event=run.get("cancel_event"),
                 on_status=_emit_vm_status,
             )
-            if not active_run or active_run["run_id"] != run_id or run.get("cancelled"):
+            if _get_active_run(run_id) is None or run.get("cancelled"):
                 return
 
             set_runtime_gateway_host(vm_ip, port=vm_controller.config.jupyter_port)
@@ -1554,14 +1750,29 @@ async def run_execution_loop(run_id: str, resume_from_hitl: bool = False):
                 }
             )
             gcs_data_bucket = get_gcs_data_bucket() or os.environ.get("GCS_OUTPUT_BUCKET", "").strip()
-            stage_in_res = await asyncio.to_thread(
-                vm_controller.stage_in,
-                vm_ip,
-                run_id,
-                run.get("dataset_rel_path", ""),
-                gcs_data_bucket,
-                get_gcs_data_prefix(),
-            )
+            gcs_out_bucket = os.environ.get("GCS_OUTPUT_BUCKET", "").strip() or None
+            is_followup = run.get("reuse_mode") == "followup_derivatives"
+            ref_deriv_ids = list(run.get("reference_run_ids") or []) if is_followup else []
+            if is_followup and ref_deriv_ids:
+                stage_in_res = await asyncio.to_thread(
+                    vm_controller.stage_in,
+                    vm_ip,
+                    run_id,
+                    run.get("dataset_rel_path", ""),
+                    gcs_data_bucket,
+                    get_gcs_data_prefix(),
+                    reference_derivative_run_ids=ref_deriv_ids,
+                    output_bucket=gcs_out_bucket,
+                )
+            else:
+                stage_in_res = await asyncio.to_thread(
+                    vm_controller.stage_in,
+                    vm_ip,
+                    run_id,
+                    run.get("dataset_rel_path", ""),
+                    gcs_data_bucket,
+                    get_gcs_data_prefix(),
+                )
             staged_vm_ip = vm_ip
             run["vm_controller"] = vm_controller
             run["staged_vm_ip"] = vm_ip
@@ -1618,7 +1829,7 @@ async def run_execution_loop(run_id: str, resume_from_hitl: bool = False):
 
         async def handle_phase2_node(node_name: str, node_data: dict) -> bool:
             nonlocal critic_attempt
-            if not active_run or active_run["run_id"] != run_id:
+            if _get_active_run(run_id) is None or run.get("cancelled"):
                 logger.info("Run %s: Execution cancelled during executor/critic loop.", run_id)
                 return False
 
@@ -1777,6 +1988,7 @@ async def run_execution_loop(run_id: str, resume_from_hitl: bool = False):
             run.get("name"),
             created_by=run.get("created_by"),
             artifact_store=artifact_store,
+            study_tag=run.get("study_tag"),
         )
         await asyncio.to_thread(prune_intermediate_checkpoints, db_target, run_id)
         if result.get("reference_run_id") or result.get("reference_run_ids"):
@@ -1824,9 +2036,12 @@ async def run_execution_loop(run_id: str, resume_from_hitl: bool = False):
 
     except (asyncio.CancelledError, VmCancelledError):
         logger.warning("Run %s background task was cancelled.", run_id)
-        ok_code_count, plot_count = await asyncio.to_thread(
-            _persist_partial_run_artifacts, graph_app, run_id, cb
-        )
+        if entered_phase_3:
+            ok_code_count, plot_count = await asyncio.to_thread(
+                _persist_partial_run_artifacts, graph_app, run_id, cb
+            )
+        else:
+            ok_code_count, plot_count = 0, 0
         fallback_summary = build_fallback_summary(
             directive=run["directive"],
             data_path=run["container_data_path"],
@@ -1920,9 +2135,13 @@ async def run_execution_loop(run_id: str, resume_from_hitl: bool = False):
             await _close_run_websockets(run, code=1000)
         except Exception:
             pass
-        # Clear active run lock if this run is still the active one
-        if active_run and active_run["run_id"] == run_id:
-            active_run = None
+        if vm_lock_acquired:
+            try:
+                _get_vm_execution_lock().release()
+            except RuntimeError:
+                pass
+        # Clear active run entry if this run is still registered
+        _unregister_active_run(run_id)
 
 
 @app.post("/api/runs", response_model=CreateRunResponse)
@@ -1950,34 +2169,13 @@ async def create_run(
     )
 
     async with _active_run_lock:
-        if active_run is not None:
+        if len(active_runs) >= MAX_CONCURRENT_PLANNING_RUNS:
             raise HTTPException(
                 status_code=409,
-                detail=f"A run is already active: {active_run['run_id']}. "
-                "Wait for it to complete or cancel it.",
-            )
-
-        # Security: resolve and ensure data_path stays strictly inside DATA_DIR
-        data_path = _resolve_safe_data_path(req.data_path)
-
-        if not await asyncio.to_thread(os.path.exists, data_path):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Path does not exist: {req.data_path}",
-            )
-
-        # Container-side path mapping (for Docker sandbox)
-        container_data_path = to_container_data_path(data_path, data_dir=_get_data_dir())
-
-        # Fast check BIDS status instantly
-        is_bids = await asyncio.to_thread(_detect_is_bids, data_path)
-
-        # Validate optional run name uniqueness
-        clean_name = req.name.strip() if isinstance(req.name, str) and req.name.strip() else None
-        if clean_name and await asyncio.to_thread(resolve_run_id, db_target, clean_name):
-            raise HTTPException(
-                status_code=409,
-                detail=f"Run name '{clean_name}' is already in use.",
+                detail=(
+                    f"Maximum concurrent planning runs ({MAX_CONCURRENT_PLANNING_RUNS}) reached. "
+                    "Wait for an active run to finish or cancel one before starting another."
+                ),
             )
 
         # Load reference run memory if provided (supports single or multi-run, by run_id or run name)
@@ -1997,6 +2195,7 @@ async def create_run(
 
         loaded_refs: list[dict] = []
         resolved_ref_ids: list[str] = []
+        store_for_refs = _get_artifact_store()
         for ref_ident in requested_refs:
             resolved_ref = await asyncio.to_thread(resolve_run_id, db_target, ref_ident) or ref_ident
             mem = await asyncio.to_thread(_load_reference_memory, resolved_ref)
@@ -2006,9 +2205,59 @@ async def create_run(
                     detail=f"Reference run '{ref_ident}' not found or has no run_memory.json.",
                 )
             canonical_ref_id = str(mem.get("thread_id") or resolved_ref).strip()
+            if req.reuse_mode == "followup_derivatives":
+                mem = dict(mem)
+                try:
+                    deriv_items = await asyncio.to_thread(store_for_refs.list_artifacts, canonical_ref_id)
+                except Exception:
+                    deriv_items = []
+                mem["derivative_files"] = [
+                    f"/mnt/derivatives/{canonical_ref_id}/{it['path']}"
+                    for it in deriv_items
+                    if isinstance(it, dict) and it.get("path")
+                ]
             if canonical_ref_id not in resolved_ref_ids:
                 resolved_ref_ids.append(canonical_ref_id)
                 loaded_refs.append(mem)
+
+        # Allow `followup_derivatives` to inherit primary reference's data_path if omitted
+        effective_data_rel = (req.data_path or "").strip()
+        if not effective_data_rel and req.reuse_mode == "followup_derivatives" and loaded_refs:
+            parent_dp = str(loaded_refs[0].get("data_path") or "").strip()
+            if parent_dp.startswith("/mnt/data/"):
+                effective_data_rel = parent_dp[len("/mnt/data/") :]
+            else:
+                effective_data_rel = parent_dp
+        if not effective_data_rel:
+            raise HTTPException(status_code=400, detail="data_path is required.")
+
+        # Security: resolve and ensure data_path stays strictly inside DATA_DIR
+        data_path = _resolve_safe_data_path(effective_data_rel)
+
+        if not await asyncio.to_thread(os.path.exists, data_path):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Path does not exist: {effective_data_rel}",
+            )
+
+        # Container-side path mapping (for Docker sandbox)
+        container_data_path = to_container_data_path(data_path, data_dir=_get_data_dir())
+
+        # Fast check BIDS status instantly
+        is_bids = await asyncio.to_thread(_detect_is_bids, data_path)
+
+        # Validate optional run name uniqueness
+        clean_name = req.name.strip() if isinstance(req.name, str) and req.name.strip() else None
+        clean_study_tag = (
+            req.study_tag.strip()
+            if isinstance(req.study_tag, str) and req.study_tag.strip()
+            else None
+        )
+        if clean_name and await asyncio.to_thread(resolve_run_id, db_target, clean_name):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Run name '{clean_name}' is already in use.",
+            )
 
         primary_ref_id = resolved_ref_ids[0] if resolved_ref_ids else None
         if len(loaded_refs) == 1:
@@ -2059,6 +2308,7 @@ async def create_run(
                 created_by=created_by,
                 reference_run_id=primary_ref_id,
                 reference_run_ids=resolved_ref_ids,
+                study_tag=clean_study_tag,
             )
         except Exception as exc:
             if is_integrity_error(exc):
@@ -2071,10 +2321,11 @@ async def create_run(
         # Register the active run under INGEST phase and spawn background task
         rel_data_subpath = os.path.relpath(data_path, os.path.realpath(_get_data_dir())).replace("\\", "/")
         if rel_data_subpath == ".":
-            rel_data_subpath = req.data_path.strip().lstrip("/")
-        active_run = {
+            rel_data_subpath = effective_data_rel.lstrip("/")
+        new_run_entry = {
             "run_id": thread_id,
             "name": clean_name,
+            "study_tag": clean_study_tag,
             "created_by": created_by,
             "timestamp": run_iso_timestamp,
             "directive": req.directive,
@@ -2103,18 +2354,19 @@ async def create_run(
             "cancelled": False,
             "error": None,
         }
+        _register_active_run(thread_id, new_run_entry)
         try:
             task = asyncio.create_task(run_execution_loop(thread_id))
-            active_run["task"] = task
+            new_run_entry["task"] = task
         except Exception:
-            active_run = None
+            _unregister_active_run(thread_id)
             raise
 
         logger.info("Created and started run %s in ingest phase for data path: %s", thread_id, req.data_path)
 
         return CreateRunResponse(
             run_id=thread_id,
-            data_path=req.data_path,
+            data_path=effective_data_rel,
             container_data_path=container_data_path,
             is_bids=is_bids,
             name=clean_name,
@@ -2122,27 +2374,58 @@ async def create_run(
             reference_run_id=primary_ref_id,
             reference_run_ids=resolved_ref_ids,
             reuse_mode=req.reuse_mode,
+            study_tag=clean_study_tag,
         )
 
 
 @app.patch("/api/runs/{run_id}")
-async def rename_run(run_id: str, req: UpdateRunRequest):
+async def rename_run(
+    run_id: str,
+    req: UpdateRunRequest,
+    x_admin_key: Optional[str] = Header(None, alias="X-Admin-Key"),
+    x_goog_authenticated_user_email: Optional[str] = Header(
+        None, alias="X-Goog-Authenticated-User-Email"
+    ),
+    x_goog_iap_jwt_assertion: Optional[str] = Header(
+        None, alias="X-Goog-IAP-JWT-Assertion"
+    ),
+):
     """Assign/update a human-readable name and/or pin a run as a protocol template."""
     db_target = _get_db_target()
     resolved_id = await asyncio.to_thread(resolve_run_id, db_target, run_id) or run_id
     _validate_run_id_or_400(resolved_id)
     run_record = await asyncio.to_thread(get_run_by_id, db_target, resolved_id)
-    is_active = bool(active_run and active_run["run_id"] == resolved_id)
+    active_entry = _get_active_run(resolved_id)
+    is_active = active_entry is not None
     if not run_record and not is_active:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
 
+    iap_email = resolve_authenticated_user(
+        x_goog_authenticated_user_email,
+        x_goog_iap_jwt_assertion,
+    )
+    resource_creator = (
+        run_record.get("created_by")
+        if run_record
+        else (active_entry.get("created_by") if active_entry else None)
+    )
+    if not is_owner_or_admin(resource_creator, iap_email, x_admin_key):
+        raise HTTPException(
+            status_code=403,
+            detail="Only the run creator or an administrator can modify this run.",
+        )
+
     fields_set = req.model_fields_set
-    if "name" not in fields_set and "is_template" not in fields_set:
-        raise HTTPException(status_code=400, detail="Provide 'name' and/or 'is_template' to update.")
+    if "name" not in fields_set and "is_template" not in fields_set and "study_tag" not in fields_set:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide 'name', 'is_template', and/or 'study_tag' to update.",
+        )
 
     mem_updates: dict[str, Any] = {}
-    current_name = run_record.get("name") if run_record else (active_run.get("name") if is_active else None)
-    current_template = bool(run_record.get("is_template")) if run_record else bool(is_active and active_run.get("is_template"))
+    current_name = run_record.get("name") if run_record else (active_entry.get("name") if active_entry else None)
+    current_template = bool(run_record.get("is_template")) if run_record else bool(active_entry and active_entry.get("is_template"))
+    current_study_tag = run_record.get("study_tag") if run_record else (active_entry.get("study_tag") if active_entry else None)
 
     if "name" in fields_set:
         clean_name = req.name.strip() if isinstance(req.name, str) and req.name.strip() else None
@@ -2154,8 +2437,8 @@ async def rename_run(run_id: str, req: UpdateRunRequest):
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
         current_name = clean_name
         mem_updates["name"] = clean_name
-        if is_active:
-            active_run["name"] = clean_name
+        if active_entry is not None:
+            active_entry["name"] = clean_name
 
     if "is_template" in fields_set and req.is_template is not None:
         tpl_flag = bool(req.is_template)
@@ -2164,12 +2447,29 @@ async def rename_run(run_id: str, req: UpdateRunRequest):
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
         current_template = tpl_flag
         mem_updates["is_template"] = tpl_flag
-        if is_active:
-            active_run["is_template"] = tpl_flag
+        if active_entry is not None:
+            active_entry["is_template"] = tpl_flag
+
+    if "study_tag" in fields_set:
+        clean_tag = req.study_tag.strip() if isinstance(req.study_tag, str) and req.study_tag.strip() else None
+        updated_tag = await asyncio.to_thread(update_run_study_tag, db_target, resolved_id, clean_tag)
+        if not updated_tag and not is_active:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+        current_study_tag = clean_tag
+        mem_updates["study_tag"] = clean_tag
+        if active_entry is not None:
+            active_entry["study_tag"] = clean_tag
 
     if mem_updates:
         await asyncio.to_thread(_update_run_memory_fields, resolved_id, mem_updates)
-    return JSONResponse(content={"run_id": resolved_id, "name": current_name, "is_template": current_template})
+    return JSONResponse(
+        content={
+            "run_id": resolved_id,
+            "name": current_name,
+            "is_template": current_template,
+            "study_tag": current_study_tag,
+        }
+    )
 
 
 @app.get("/api/runs/{run_id}/memory")
@@ -2497,36 +2797,39 @@ async def get_run_state(run_id: str):
     db_target = _get_db_target()
     resolved_id = await asyncio.to_thread(resolve_run_id, db_target, run_id) or run_id
 
-    # Check active run first
-    if active_run and active_run["run_id"] == resolved_id:
-        primary_ref_id = active_run.get("reference_run_id")
-        ref_ids = list(active_run.get("reference_run_ids") or [])
+    # Check active runs first (supports concurrent planning + legacy patched active_run)
+    active_entry = _get_active_run(resolved_id)
+    if active_entry is not None:
+        primary_ref_id = active_entry.get("reference_run_id")
+        ref_ids = list(active_entry.get("reference_run_ids") or [])
         if primary_ref_id and primary_ref_id not in ref_ids:
             ref_ids = [primary_ref_id, *ref_ids]
         store = _get_artifact_store()
         ref_names = await asyncio.to_thread(_resolve_reference_run_names, db_target, store, ref_ids) if ref_ids else {}
         result = {
             "run_id": resolved_id,
-            "name": active_run.get("name"),
-            "created_by": active_run.get("created_by"),
-            "timestamp": active_run.get("timestamp"),
-            "summary": active_run.get("summary"),
-            "phase": active_run["phase"],
-            "is_template": bool(active_run.get("is_template", False)),
+            "name": active_entry.get("name"),
+            "created_by": active_entry.get("created_by"),
+            "timestamp": active_entry.get("timestamp"),
+            "summary": active_entry.get("summary"),
+            "phase": active_entry["phase"],
+            "is_template": bool(active_entry.get("is_template", False)),
             "reference_run_id": primary_ref_id,
             "reference_run_ids": ref_ids,
             "reference_run_name": ref_names.get(primary_ref_id) if primary_ref_id else None,
             "reference_run_names": ref_names,
-            "reuse_mode": active_run.get("reuse_mode") or "adapt_to_dataset",
+            "reuse_mode": active_entry.get("reuse_mode") or "adapt_to_dataset",
+            "plan_kind": active_entry.get("plan_kind") or "plan_ready",
+            "privacy_notice": active_entry.get("privacy_notice") or "",
             "state": {
-                "user_directive": active_run.get("directive", ""),
-                "data_path": active_run.get("container_data_path", ""),
+                "user_directive": active_entry.get("directive", ""),
+                "data_path": active_entry.get("container_data_path", ""),
             },
         }
-        if active_run["graph_app"] and active_run["graph_config"]:
+        if active_entry.get("graph_app") and active_entry.get("graph_config"):
             try:
                 state = await asyncio.to_thread(
-                    active_run["graph_app"].get_state, active_run["graph_config"]
+                    active_entry["graph_app"].get_state, active_entry["graph_config"]
                 )
                 if state and state.values:
                     result["state"] = {
@@ -2540,7 +2843,7 @@ async def get_run_state(run_id: str):
                     )
             except Exception:
                 pass
-        cb = active_run.get("callback_handler")
+        cb = active_entry.get("callback_handler")
         if cb is not None:
             if len(cb.streamed_code_blocks) > len(result["state"].get("executed_code_blocks") or []):
                 result["state"]["executed_code_blocks"] = list(cb.streamed_code_blocks)
@@ -2693,6 +2996,121 @@ async def get_run_plot(run_id: str, filename: str):
     )
 
 
+_PREVIEWABLE_ARTIFACT_EXTS = {".csv", ".tsv", ".txt", ".md", ".json", ".py", ".ipynb"}
+_MAX_ARTIFACT_PREVIEW_BYTES = 65536
+_MAX_ARTIFACT_PREVIEW_ROWS = 50
+
+
+@app.get("/api/runs/{run_id}/artifacts")
+async def list_run_artifacts(run_id: str):
+    """List downloadable artifacts stored for a run (tables, code, notebooks, derivatives, plots)."""
+    resolved_id = await asyncio.to_thread(resolve_run_id, _get_db_target(), run_id) or run_id
+    try:
+        _validate_storage_run_id(resolved_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid run_id.")
+    store = _get_artifact_store()
+    artifacts = await asyncio.to_thread(store.list_artifacts, resolved_id)
+    return JSONResponse(content={"run_id": resolved_id, "artifacts": artifacts})
+
+
+@app.get("/api/runs/{run_id}/artifacts/{artifact_path:path}")
+async def get_run_artifact(
+    run_id: str,
+    artifact_path: str,
+    preview: bool = Query(default=False),
+):
+    """Serve an inline preview (`?preview=true`) or attachment download / GCS V4 signed redirect."""
+    resolved_id = await asyncio.to_thread(resolve_run_id, _get_db_target(), run_id) or run_id
+    try:
+        _validate_storage_run_id(resolved_id)
+        clean_rel = _validate_storage_rel_path(artifact_path)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid run_id or artifact path.")
+
+    store = _get_artifact_store()
+    ext = posixpath.splitext(clean_rel.lower())[1]
+    basename = posixpath.basename(clean_rel)
+
+    if preview:
+        if ext not in _PREVIEWABLE_ARTIFACT_EXTS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Inline preview is not supported for '{ext or 'binary'}' files.",
+            )
+        try:
+            data, total_size, truncated = await asyncio.to_thread(
+                store.read_bytes_slice, resolved_id, clean_rel, _MAX_ARTIFACT_PREVIEW_BYTES
+            )
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid artifact path.")
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail=f"Artifact '{clean_rel}' not found.")
+
+        text = data.decode("utf-8", errors="replace")
+        payload: dict[str, Any] = {
+            "path": clean_rel,
+            "name": basename,
+            "content_type": infer_artifact_content_type(clean_rel),
+            "size_bytes": total_size,
+            "truncated": truncated,
+            "text": text,
+        }
+        if ext in {".csv", ".tsv"}:
+            delimiter = "\t" if ext == ".tsv" else ","
+            try:
+                reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+                parsed_rows: list[list[str]] = []
+                for idx, row in enumerate(reader):
+                    if idx > _MAX_ARTIFACT_PREVIEW_ROWS:
+                        break
+                    parsed_rows.append(row)
+                if parsed_rows:
+                    payload["columns"] = parsed_rows[0]
+                    payload["rows"] = parsed_rows[1:]
+                else:
+                    payload["columns"] = []
+                    payload["rows"] = []
+            except csv.Error:
+                payload["columns"] = []
+                payload["rows"] = []
+        return JSONResponse(content=payload)
+
+    # Download mode: prefer GCS V4 signed URL redirect, otherwise local FileResponse attachment
+    try:
+        signed_url = await asyncio.to_thread(store.generate_download_url, resolved_id, clean_rel)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid artifact path.")
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Artifact '{clean_rel}' not found.")
+
+    if signed_url:
+        return RedirectResponse(url=signed_url, status_code=307)
+
+    try:
+        local_path = await asyncio.to_thread(store.resolve_local_artifact_path, resolved_id, clean_rel)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid artifact path.")
+    if local_path:
+        return FileResponse(
+            local_path,
+            filename=basename,
+            media_type=infer_artifact_content_type(clean_rel),
+            content_disposition_type="attachment",
+        )
+
+    try:
+        raw_bytes = await asyncio.to_thread(store.read_bytes, resolved_id, clean_rel)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Artifact '{clean_rel}' not found.")
+    safe_basename = basename.replace('"', "_")
+    return Response(
+        content=raw_bytes,
+        media_type=infer_artifact_content_type(clean_rel),
+        headers={"Content-Disposition": f'attachment; filename="{safe_basename}"'},
+    )
+
+
 def _accept_hitl_decision(run: dict, decision: Any, feedback: Any) -> tuple[bool, int, str]:
     """
     Validate and atomically accept an HITL decision so concurrent REST/WS
@@ -2707,6 +3125,17 @@ def _accept_hitl_decision(run: dict, decision: Any, feedback: Any) -> tuple[bool
         return False, 409, "Run is not currently awaiting user decision."
 
     clean_feedback = (feedback or "").strip()
+    if (
+        decision == "approve"
+        and not clean_feedback
+        and run.get("plan_kind") == "needs_clarification"
+    ):
+        return (
+            False,
+            409,
+            "Planner requested clarification before generating a plan. Please answer the questions or submit revision feedback first.",
+        )
+
     if decision == "reject":
         run["phase"] = RunPhase.FAILED
     elif clean_feedback:
@@ -2747,9 +3176,11 @@ async def _rehydrate_hitl_run(resolved_id: str) -> Optional[dict]:
 
     Caller must hold `_active_run_lock` and ensure `active_run is None`.
     """
-    global active_run
-    if active_run is not None:
-        return active_run if active_run["run_id"] == resolved_id else None
+    existing = _get_active_run(resolved_id)
+    if existing is not None:
+        return existing
+    if len(active_runs) >= MAX_CONCURRENT_PLANNING_RUNS:
+        return None
 
     db_target = _get_db_target()
     run_record = await asyncio.to_thread(get_run_by_id, db_target, resolved_id)
@@ -2808,13 +3239,13 @@ async def _rehydrate_hitl_run(resolved_id: str) -> Optional[dict]:
         "cancelled": False,
         "error": None,
     }
-    active_run = rehydrated
+    _register_active_run(resolved_id, rehydrated)
     try:
         rehydrated["task"] = asyncio.create_task(
             run_execution_loop(resolved_id, resume_from_hitl=True)
         )
     except Exception:
-        active_run = None
+        _unregister_active_run(resolved_id)
         raise
     logger.info("Rehydrated awaiting_hitl run %s from checkpointer.", resolved_id)
     return rehydrated
@@ -2824,23 +3255,10 @@ async def _rehydrate_hitl_run(resolved_id: str) -> Optional[dict]:
 async def submit_hitl_decision(run_id: str, req: HitlDecisionRequest):
     """Submit an HITL plan approval, revision feedback, or rejection over REST."""
     resolved_id = await asyncio.to_thread(resolve_run_id, _get_db_target(), run_id) or run_id
-    target_run = active_run if (active_run and active_run["run_id"] == resolved_id) else None
+    target_run = _get_active_run(resolved_id)
     if target_run is None:
-        if active_run is not None:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Another run is currently active: {active_run['run_id']}.",
-            )
         async with _active_run_lock:
-            if active_run is None:
-                target_run = await _rehydrate_hitl_run(resolved_id)
-            elif active_run["run_id"] == resolved_id:
-                target_run = active_run
-            else:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Another run is currently active: {active_run['run_id']}.",
-                )
+            target_run = _get_active_run(resolved_id) or await _rehydrate_hitl_run(resolved_id)
     if target_run is None:
         raise HTTPException(status_code=404, detail="Run not found or not active.")
     ok, status_code, detail = _accept_hitl_decision(target_run, req.decision, req.feedback)
@@ -2852,10 +3270,35 @@ async def submit_hitl_decision(run_id: str, req: HitlDecisionRequest):
 
 
 @app.post("/api/runs/{run_id}/cancel")
-async def cancel_run(run_id: str):
-    """Cancel the active run (releases the single-session lock and notifies observers)."""
+async def cancel_run(
+    run_id: str,
+    x_admin_key: Optional[str] = Header(None, alias="X-Admin-Key"),
+    x_goog_authenticated_user_email: Optional[str] = Header(
+        None, alias="X-Goog-Authenticated-User-Email"
+    ),
+    x_goog_iap_jwt_assertion: Optional[str] = Header(
+        None, alias="X-Goog-IAP-JWT-Assertion"
+    ),
+):
+    """Cancel an active run (owner or admin) and release its planning/VM slot."""
     logger.info("Cancel requested for run: %s", run_id)
-    cancelled_id = await _cancel_active_run(run_id, reason="Run cancelled by user.")
+    db_target = _get_db_target()
+    resolved_id = await asyncio.to_thread(resolve_run_id, db_target, run_id) or run_id
+    target_run = _get_active_run(resolved_id)
+    if not target_run:
+        raise HTTPException(status_code=404, detail="Run not found or not active.")
+
+    iap_email = resolve_authenticated_user(
+        x_goog_authenticated_user_email,
+        x_goog_iap_jwt_assertion,
+    )
+    if not is_owner_or_admin(target_run.get("created_by"), iap_email, x_admin_key):
+        raise HTTPException(
+            status_code=403,
+            detail="Only the run creator or an administrator can cancel this run.",
+        )
+
+    cancelled_id = await _cancel_active_run(resolved_id, reason="Run cancelled by user.")
     if cancelled_id:
         return JSONResponse(content={"status": "cancelled", "run_id": cancelled_id})
     raise HTTPException(status_code=404, detail="Run not found or not active.")
@@ -2900,7 +3343,7 @@ async def delete_run(
     """Permanently delete a past run (database entry, checkpoints, and output artifacts)."""
     db_target = _get_db_target()
     resolved_id = await asyncio.to_thread(resolve_run_id, db_target, run_id) or run_id
-    if active_run and active_run["run_id"] == resolved_id:
+    if _get_active_run(resolved_id) is not None:
         raise HTTPException(
             status_code=409,
             detail="Cannot delete an active run. Cancel it first.",
@@ -2947,13 +3390,12 @@ async def stream_run(websocket: WebSocket, run_id: str, last_seq: int = Query(0,
 
     resolved_id = await asyncio.to_thread(resolve_run_id, _get_db_target(), run_id) or run_id
 
-    # Validate that this run exists and is the active run (or rehydrate awaiting_hitl)
-    if not active_run or active_run["run_id"] != resolved_id:
-        if active_run is None:
-            async with _active_run_lock:
-                if active_run is None:
-                    await _rehydrate_hitl_run(resolved_id)
-    if not active_run or active_run["run_id"] != resolved_id:
+    # Validate that this run exists and is active (or rehydrate awaiting_hitl)
+    run = _get_active_run(resolved_id)
+    if run is None:
+        async with _active_run_lock:
+            run = _get_active_run(resolved_id) or await _rehydrate_hitl_run(resolved_id)
+    if run is None:
         await websocket.send_json(
             {
                 "type": "error",
@@ -2963,8 +3405,6 @@ async def stream_run(websocket: WebSocket, run_id: str, last_seq: int = Query(0,
         )
         await websocket.close(code=1008)
         return
-
-    run = active_run
     lock = run.setdefault("event_lock", asyncio.Lock())
     websockets_set = run.setdefault("websockets", set())
 
@@ -2988,8 +3428,8 @@ async def stream_run(websocket: WebSocket, run_id: str, last_seq: int = Query(0,
 
     try:
         while True:
-            # If the run has finished and active_run cleared, exit the listener loop
-            if not active_run or active_run["run_id"] != resolved_id:
+            # If the run has finished and been unregistered, exit the listener loop
+            if _get_active_run(resolved_id) is None:
                 break
 
             data = await websocket.receive_text()

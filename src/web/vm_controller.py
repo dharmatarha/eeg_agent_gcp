@@ -332,9 +332,12 @@ class SandboxVmController:
         gcs_data_prefix: str = "datasets",
         extract_archive: bool = True,
         clean_existing: bool = True,
+        reference_derivative_run_ids: Optional[list[str]] = None,
+        output_bucket: Optional[str] = None,
+        skip_raw_dataset: bool = False,
     ) -> dict[str, Any]:
-        """Tell the VM daemon to pull only the target dataset from GCS onto `/scratch/data`."""
-        payload = {
+        """Tell the VM daemon to pull only the target dataset (and optional parent derivatives) from GCS."""
+        payload: dict[str, Any] = {
             "run_id": run_id,
             "dataset_rel_path": dataset_rel_path,
             "gcs_data_bucket": gcs_data_bucket,
@@ -342,6 +345,12 @@ class SandboxVmController:
             "extract_archive": extract_archive,
             "clean_existing": clean_existing,
         }
+        if reference_derivative_run_ids:
+            payload["reference_derivative_run_ids"] = list(reference_derivative_run_ids)
+        if output_bucket:
+            payload["output_bucket"] = output_bucket
+        if skip_raw_dataset:
+            payload["skip_raw_dataset"] = True
         status_code, body = self._daemon_request(
             vm_ip,
             "POST",

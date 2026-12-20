@@ -85,7 +85,7 @@ write_files:
       [Service]
       Type=oneshot
       RemainAfterExit=yes
-      ExecStart=/bin/bash -c 'mkdir -p /scratch; if ! mountpoint -q /scratch; then blkid /dev/disk/by-id/google-scratch >/dev/null 2>&1 || mkfs.ext4 -m 0 -E lazy_itable_init=0,lazy_journal_init=0,discard /dev/disk/by-id/google-scratch; mount -o discard,defaults,nosuid,nodev,noexec /dev/disk/by-id/google-scratch /scratch; fi; mkdir -p /scratch/data /scratch/output /scratch/tmp; chown -R 1000:1000 /scratch'
+      ExecStart=/bin/bash -c 'mkdir -p /scratch; if ! mountpoint -q /scratch; then blkid /dev/disk/by-id/google-scratch >/dev/null 2>&1 || mkfs.ext4 -m 0 -E lazy_itable_init=0,lazy_journal_init=0,discard /dev/disk/by-id/google-scratch; mount -o discard,defaults,nosuid,nodev,noexec /dev/disk/by-id/google-scratch /scratch; fi; mkdir -p /scratch/data /scratch/derivatives /scratch/output /scratch/tmp; chown -R 1000:1000 /scratch'
 
       [Install]
       WantedBy=multi-user.target
@@ -155,6 +155,7 @@ write_files:
         -e MPLBACKEND=Agg \
         -e MNE_DATA=/opt/mne_data \
         -v /scratch/data:/mnt/data:ro \
+        -v /scratch/derivatives:/mnt/derivatives:ro \
         -v /scratch/output:/output:rw \
         ${SANDBOX_IMAGE_URI}
       ExecStop=/usr/bin/docker stop -t 10 eeg-sandbox

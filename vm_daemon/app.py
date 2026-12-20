@@ -27,11 +27,14 @@ class LeaseRequest(BaseModel):
 
 class StageInRequest(BaseModel):
     run_id: str = Field(..., min_length=1)
-    dataset_rel_path: str = Field(..., min_length=1)
-    gcs_data_bucket: str = Field(..., min_length=1)
+    dataset_rel_path: str = Field("")
+    gcs_data_bucket: str = Field("")
     gcs_data_prefix: str = Field("datasets")
     extract_archive: bool = True
     clean_existing: bool = True
+    reference_derivative_run_ids: list[str] = Field(default_factory=list)
+    output_bucket: Optional[str] = None
+    skip_raw_dataset: bool = False
 
 
 class StageOutRequest(BaseModel):
@@ -154,6 +157,9 @@ def create_daemon_app(
                     gcs_data_prefix=req.gcs_data_prefix,
                     extract_archive=req.extract_archive,
                     clean_existing=req.clean_existing,
+                    reference_derivative_run_ids=req.reference_derivative_run_ids,
+                    output_bucket=req.output_bucket,
+                    skip_raw_dataset=req.skip_raw_dataset,
                     max_archive_extract_bytes=cfg.max_archive_extract_bytes,
                     max_archive_files=cfg.max_archive_files,
                     sandbox_uid=cfg.sandbox_uid,

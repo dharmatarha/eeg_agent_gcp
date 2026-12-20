@@ -87,3 +87,21 @@ def test_verify_iap_jwt_and_resolve_authenticated_user(monkeypatch):
     monkeypatch.delenv("IAP_EXPECTED_AUDIENCE", raising=False)
     monkeypatch.delenv("REQUIRE_IAP_JWT", raising=False)
     assert resolve_authenticated_user("accounts.google.com:alice@lab.org", None, verify_fn=fake_verify) == "alice@lab.org"
+
+
+def test_is_owner_or_admin(monkeypatch):
+    from src.web.auth import is_owner_or_admin
+
+    monkeypatch.setenv("ADMIN_API_KEY", "top-secret")
+    monkeypatch.setenv("IAP_ADMIN_EMAILS", "pi@lab.org")
+
+    assert is_owner_or_admin("alice@lab.org", "alice@lab.org", None) is True
+    assert is_owner_or_admin("alice@lab.org", "ALICE@lab.org", None) is True
+    assert is_owner_or_admin("alice@lab.org", "bob@lab.org", None) is False
+    assert is_owner_or_admin("alice@lab.org", "pi@lab.org", None) is True
+    assert is_owner_or_admin("alice@lab.org", "bob@lab.org", "top-secret") is True
+    assert is_owner_or_admin(None, "bob@lab.org", None) is True
+
+    monkeypatch.delenv("ADMIN_API_KEY", raising=False)
+    monkeypatch.delenv("IAP_ADMIN_EMAILS", raising=False)
+    assert is_owner_or_admin("alice@lab.org", None, None) is True

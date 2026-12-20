@@ -15,8 +15,15 @@ import {
   GitBranch,
   RefreshCw,
   Pin,
+  Download,
+  FolderOpen,
+  Zap,
 } from "lucide-react";
-import { regenerateRunSummary, updateRunMetadata } from "@/lib/api";
+import {
+  getArtifactDownloadUrl,
+  regenerateRunSummary,
+  updateRunMetadata,
+} from "@/lib/api";
 import type { ReuseMode } from "@/lib/types";
 
 interface RunSummaryCardProps {
@@ -32,6 +39,7 @@ interface RunSummaryCardProps {
   codeCount: number;
   plotCount: number;
   isTemplate?: boolean;
+  canMutate?: boolean;
   referenceRunId?: string | null;
   referenceRunIds?: string[];
   referenceRunName?: string | null;
@@ -39,7 +47,7 @@ interface RunSummaryCardProps {
   reuseMode?: ReuseMode;
   onSummaryUpdated: (summary: string) => void;
   onTemplateUpdated?: (isTemplate: boolean) => void;
-  onSelectTab: (tab: "summary" | "chat" | "code" | "plots" | "report") => void;
+  onSelectTab: (tab: "summary" | "chat" | "code" | "plots" | "files" | "report") => void;
 }
 
 export function RunSummaryCard({
@@ -55,6 +63,7 @@ export function RunSummaryCard({
   codeCount,
   plotCount,
   isTemplate = false,
+  canMutate = true,
   referenceRunId = null,
   referenceRunIds = [],
   referenceRunName = null,
@@ -106,13 +115,18 @@ export function RunSummaryCard({
               </h2>
               {phase === "completed" ? (
                 <span
+                  title={
+                    isApproved
+                      ? "Automated VLM & static EEG linter verification — always review methods, code, and outputs before publication."
+                      : "Automated QA flagged issues that warrant researcher review."
+                  }
                   className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
                     isApproved
                       ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
                       : "bg-amber-500/15 text-amber-300 border-amber-500/30"
                   }`}
                 >
-                  {isApproved ? "QA Approved" : "Completed (Needs Review)"}
+                  {isApproved ? "Automated QA Passed" : "Completed (Needs Review)"}
                 </span>
               ) : (
                 <span className="text-[11px] font-medium px-2 py-0.5 rounded-full border bg-red-500/15 text-red-300 border-red-500/30">
@@ -134,8 +148,15 @@ export function RunSummaryCard({
               <button
                 type="button"
                 onClick={handleToggleTemplate}
-                disabled={togglingTemplate}
-                className={`flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg border transition-colors disabled:opacity-50 cursor-pointer ${
+                disabled={togglingTemplate || !canMutate}
+                title={
+                  canMutate
+                    ? isTemplate
+                      ? "Unpin template"
+                      : "Pin as reusable protocol template"
+                    : "Only the run creator or an administrator can modify template status"
+                }
+                className={`flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg border transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
                   isTemplate
                     ? "bg-amber-500/20 text-amber-200 border-amber-500/40 hover:bg-amber-500/30"
                     : "bg-white/5 hover:bg-white/10 text-slate-300 border-white/10"
@@ -225,7 +246,11 @@ export function RunSummaryCard({
                   })}
                 </div>
                 <span className="text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-200 border border-indigo-500/30">
-                  {reuseMode === "strict_replicate" ? "Strict Replication" : "Adapted"}
+                  {reuseMode === "strict_replicate"
+                    ? "Strict Replication"
+                    : reuseMode === "followup_derivatives"
+                      ? "Follow-Up Derivatives"
+                      : "Adapted"}
                 </span>
               </div>
             );
@@ -269,14 +294,51 @@ export function RunSummaryCard({
               <Terminal className="w-3.5 h-3.5" />
               View Code ({codeCount})
             </button>
+            <button
+              type="button"
+              onClick={() => onSelectTab("files")}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-sky-500/10 text-sky-300 border border-sky-500/20 hover:bg-sky-500/20 transition-colors cursor-pointer"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              View All Files
+            </button>
+            {codeCount > 0 && (
+              <>
+                <a
+                  href={getArtifactDownloadUrl(runId, "analysis_pipeline.py")}
+                  download="analysis_pipeline.py"
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white/5 hover:bg-white/10 text-slate-300 border border-white/10 transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  .py
+                </a>
+                <a
+                  href={getArtifactDownloadUrl(runId, "analysis_notebook.ipynb")}
+                  download="analysis_notebook.ipynb"
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white/5 hover:bg-white/10 text-slate-300 border border-white/10 transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  .ipynb
+                </a>
+              </>
+            )}
             {phase === "completed" && (
-              <Link
-                href={`/?ref=${encodeURIComponent(runId)}`}
-                className="ml-auto flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-indigo-500/15 text-indigo-300 border border-indigo-500/25 hover:bg-indigo-500/25 transition-colors"
-              >
-                <GitBranch className="w-3.5 h-3.5" />
-                Use as Reference Run
-              </Link>
+              <div className="ml-auto flex flex-wrap items-center gap-2">
+                <Link
+                  href={`/?ref=${encodeURIComponent(runId)}&mode=followup_derivatives`}
+                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-amber-500/15 text-amber-200 border border-amber-500/30 hover:bg-amber-500/25 transition-colors"
+                >
+                  <Zap className="w-3.5 h-3.5" />
+                  Follow-Up / Refine
+                </Link>
+                <Link
+                  href={`/?ref=${encodeURIComponent(runId)}`}
+                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-indigo-500/15 text-indigo-300 border border-indigo-500/25 hover:bg-indigo-500/25 transition-colors"
+                >
+                  <GitBranch className="w-3.5 h-3.5" />
+                  Use as Reference Run
+                </Link>
+              </div>
             )}
           </div>
         </div>

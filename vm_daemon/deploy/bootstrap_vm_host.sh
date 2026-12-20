@@ -12,7 +12,7 @@ IDLE_TIMEOUT_MINUTES="${SANDBOX_IDLE_TIMEOUT_MINUTES:-25}"
 SANDBOX_CONTAINER_MEMORY="${SANDBOX_CONTAINER_MEMORY:-26g}"
 
 # 1. Prepare /scratch directories with UID/GID 1000 ownership
-mkdir -p "${SCRATCH_ROOT}/data" "${SCRATCH_ROOT}/output" "${SCRATCH_ROOT}/tmp"
+mkdir -p "${SCRATCH_ROOT}/data" "${SCRATCH_ROOT}/derivatives" "${SCRATCH_ROOT}/output" "${SCRATCH_ROOT}/tmp"
 chown -R 1000:1000 "${SCRATCH_ROOT}"
 
 # 2. Enforce DOCKER-USER iptables/ip6tables block against GCE Metadata Server (169.254.169.254)

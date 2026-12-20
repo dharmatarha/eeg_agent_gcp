@@ -98,6 +98,55 @@ def test_local_artifact_store_roundtrip_and_confinement(tmp_path):
     assert store.exists(run_id, "final_report.md") is False
 
 
+def test_local_list_artifacts_categories_and_slice(tmp_path):
+    from src.web.storage import classify_artifact_category
+
+    store = LocalArtifactStore(str(tmp_path / "output"))
+    run_id = "run_20261220_artifacts"
+    store.write_text(run_id, "qc_summary.csv", "subject,bad\nsub-01,0\n" * 10)
+    store.write_text(run_id, "analysis_notebook.ipynb", '{"nbformat": 4}')
+    store.write_bytes(run_id, "sub-01_evo.fif", b"\x00\x01\x02")
+    store.write_bytes(run_id, "nested/plot.png", b"\x89PNG")
+
+    artifacts = store.list_artifacts(run_id)
+    by_path = {a["path"]: a for a in artifacts}
+    assert by_path["qc_summary.csv"]["category"] == "table"
+    assert by_path["analysis_notebook.ipynb"]["category"] == "code"
+    assert by_path["sub-01_evo.fif"]["category"] == "eeg_derivative"
+    assert by_path["nested/plot.png"]["category"] == "plot"
+    assert classify_artifact_category("foo.tsv") == "table"
+    assert classify_artifact_category("foo.unknown") == "other"
+
+    chunk, total, truncated = store.read_bytes_slice(run_id, "qc_summary.csv", max_bytes=20)
+    assert len(chunk) == 20
+    assert total > 20
+    assert truncated is True
+    assert store.generate_download_url(run_id, "qc_summary.csv") is None
+
+
+def test_gcs_artifact_store_list_artifacts_and_signed_download():
+    client = _FakeGcsClient()
+    store = GcsArtifactStore(bucket_name="my-out", client=client)
+    run_id = "run_gcs_art"
+    store.write_text(run_id, "stats.tsv", "cond\tp\nA\t0.01\n")
+
+    items = store.list_artifacts(run_id)
+    assert len(items) == 1
+    assert items[0]["path"] == "stats.tsv"
+    assert items[0]["category"] == "table"
+
+    # Inject generate_signed_url onto _FakeBlob via monkeypatch on class
+    _FakeBlob.generate_signed_url = lambda self, **kw: f"https://signed.example/{self.name}?disp={kw.get('response_disposition')}"
+    try:
+        url = store.generate_download_url(run_id, "stats.tsv")
+        assert url and "stats.tsv" in url and "attachment" in url
+    finally:
+        delattr(_FakeBlob, "generate_signed_url")
+
+    with pytest.raises(FileNotFoundError):
+        store.generate_download_url(run_id, "missing.tsv")
+
+
 def test_gcs_artifact_store_roundtrip_and_confinement():
     client = _FakeGcsClient()
     store = GcsArtifactStore("test-bucket", prefix="output", client=client)
