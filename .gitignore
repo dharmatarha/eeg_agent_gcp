@@ -55,6 +55,7 @@ cover/
 # Environments & Secret Files
 .env
 .env.*
+.env_*
 !.env.example
 .venv
 env/
@@ -108,3 +109,7 @@ ui/out/
 
 # Un-ignore the Next.js frontend lib/ directory (overrides generic Python lib/ rule)
 !ui/src/lib/
+
+# Local GCP setup progress notes & rendered manifests
+gcp_dev_setup_progress.txt
+*.rendered.yaml

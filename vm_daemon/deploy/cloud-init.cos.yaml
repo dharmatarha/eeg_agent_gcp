@@ -1,0 +1,233 @@
+#cloud-config
+# Declarative Container-Optimized OS (cos-stable) bootstrap for the private
+# Compute Engine EEG sandbox VM (zero public IP, zero Cloud NAT, zero LLM keys).
+# Render placeholders (${REGION}, ${PROJECT_ID}, ${AR_REPO}, ${IMAGE_TAG},
+# ${SANDBOX_CONTAINER_MEMORY}, ${SANDBOX_IDLE_TIMEOUT_MINUTES}) via envsubst.
+
+write_files:
+  - path: /etc/eeg-sandbox/config
+    permissions: "0644"
+    owner: root:root
+    content: |
+      PROJECT_ID=${PROJECT_ID}
+      REGION=${REGION}
+      SANDBOX_IMAGE_URI=${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/sandbox:${IMAGE_TAG}
+      DAEMON_IMAGE_URI=${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/vm-daemon:${IMAGE_TAG}
+      SCRATCH_ROOT=/scratch
+      SANDBOX_IDLE_TIMEOUT_MINUTES=${SANDBOX_IDLE_TIMEOUT_MINUTES}
+      SANDBOX_CONTAINER_MEMORY=${SANDBOX_CONTAINER_MEMORY}
+
+  - path: /usr/local/sbin/fetch_vm_secrets.sh
+    permissions: "0700"
+    owner: root:root
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      source /etc/eeg-sandbox/config
+      METADATA_BASE="http://169.254.169.254/computeMetadata/v1"
+      MD_HEADER="Metadata-Flavor: Google"
+      PROJECT_ID="${PROJECT_ID:-$(curl -fsS -H "${MD_HEADER}" "${METADATA_BASE}/project/project-id")}"
+      VM_BIND_IP="$(curl -fsS -H "${MD_HEADER}" "${METADATA_BASE}/instance/network-interfaces/0/ip")"
+      ACCESS_TOKEN="$(
+        curl -fsS -H "${MD_HEADER}" "${METADATA_BASE}/instance/service-accounts/default/token" \
+        | python3 -c "import json, sys; print(json.load(sys.stdin)['access_token'])"
+      )"
+      fetch_secret() {
+        local secret_name="$1"
+        curl -fsS -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+          "https://secretmanager.googleapis.com/v1/projects/${PROJECT_ID}/secrets/${secret_name}/versions/latest:access" \
+          | python3 -c "import base64, json, sys; print(base64.b64decode(json.load(sys.stdin)['payload']['data']).decode('utf-8').strip())"
+      }
+      KG_TOKEN="$(fetch_secret eeg-kg-auth-token)"
+      DAEMON_TOKEN="$(fetch_secret eeg-sandbox-daemon-token)"
+      install -d -m 0700 /run/eeg-sandbox
+      TMP_ENV="$(mktemp /run/eeg-sandbox/.env.XXXXXX)"
+      chmod 0600 "${TMP_ENV}"
+      cat > "${TMP_ENV}" <<EOF
+      KG_AUTH_TOKEN=${KG_TOKEN}
+      SANDBOX_DAEMON_TOKEN=${DAEMON_TOKEN}
+      VM_BIND_IP=${VM_BIND_IP}
+      SANDBOX_IMAGE_URI=${SANDBOX_IMAGE_URI}
+      DAEMON_IMAGE_URI=${DAEMON_IMAGE_URI}
+      SCRATCH_ROOT=${SCRATCH_ROOT}
+      SANDBOX_IDLE_TIMEOUT_MINUTES=${SANDBOX_IDLE_TIMEOUT_MINUTES}
+      SANDBOX_CONTAINER_MEMORY=${SANDBOX_CONTAINER_MEMORY}
+      JUPYTER_GATEWAY_URL=http://${VM_BIND_IP}:8888
+      EOF
+      mv -f "${TMP_ENV}" /run/eeg-sandbox/env
+      chmod 0600 /run/eeg-sandbox/env
+
+  - path: /usr/local/sbin/eeg_poweroff_check.sh
+    permissions: "0700"
+    owner: root:root
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      source /run/eeg-sandbox/env
+      RESP="$(curl -fsS -m 5 -H "Authorization: Bearer ${SANDBOX_DAEMON_TOKEN}" "http://127.0.0.1:8890/health" || true)"
+      if [[ -z "${RESP}" ]]; then
+        exit 0
+      fi
+      SHOULD="$(printf '%s' "${RESP}" | python3 -c "import json, sys; d=json.load(sys.stdin); print('yes' if d.get('watchdog', {}).get('should_poweroff') else 'no')" 2>/dev/null || echo 'no')"
+      if [[ "${SHOULD}" == "yes" ]]; then
+        logger -t eeg-poweroff-watcher "Idle lease watchdog signaled should_poweroff=true; powering off VM."
+        /sbin/poweroff
+      fi
+
+  - path: /etc/systemd/system/eeg-scratch-mount.service
+    permissions: "0644"
+    owner: root:root
+    content: |
+      [Unit]
+      Description=Format (first boot) and mount /scratch block disk
+      Before=docker.service eeg-sandbox-container.service eeg-vm-daemon.service
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/bin/bash -c 'mkdir -p /scratch; if ! mountpoint -q /scratch; then blkid /dev/disk/by-id/google-scratch >/dev/null 2>&1 || mkfs.ext4 -m 0 -E lazy_itable_init=0,lazy_journal_init=0,discard /dev/disk/by-id/google-scratch; mount -o discard,defaults,nosuid,nodev,noexec /dev/disk/by-id/google-scratch /scratch; fi; mkdir -p /scratch/data /scratch/output /scratch/tmp; chown -R 1000:1000 /scratch'
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/eeg-netfilter-hardening.service
+    permissions: "0644"
+    owner: root:root
+    content: |
+      [Unit]
+      Description=Block GCE Metadata Server (IPv4/IPv6) and host ports from sandbox containers
+      After=docker.service
+      Requires=docker.service
+      Before=eeg-sandbox-container.service
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/bin/bash -c 'iptables -N DOCKER-USER 2>/dev/null || true; iptables -C DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null || iptables -I DOCKER-USER -d 169.254.169.254/32 -j DROP; ip6tables -N DOCKER-USER 2>/dev/null || true; ip6tables -C DOCKER-USER -d fe80::/10 -j DROP 2>/dev/null || ip6tables -I DOCKER-USER -d fe80::/10 -j DROP || true; iptables -C INPUT -i docker0 -p tcp --dport 8890 -j DROP 2>/dev/null || iptables -I INPUT -i docker0 -p tcp --dport 8890 -j DROP; iptables -C INPUT -i docker0 -p tcp --dport 22 -j DROP 2>/dev/null || iptables -I INPUT -i docker0 -p tcp --dport 22 -j DROP'
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/eeg-sandbox-secrets.service
+    permissions: "0644"
+    owner: root:root
+    content: |
+      [Unit]
+      Description=Fetch EEG-ADK Sandbox Runtime Secrets into Volatile /run/eeg-sandbox/env
+      After=network-online.target
+      Wants=network-online.target
+      Before=eeg-sandbox-container.service eeg-vm-daemon.service eeg-poweroff-watcher.service
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/local/sbin/fetch_vm_secrets.sh
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/eeg-sandbox-container.service
+    permissions: "0644"
+    owner: root:root
+    content: |
+      [Unit]
+      Description=EEG-ADK Non-Root Jupyter Sandbox Container (:8888)
+      After=docker.service network-online.target eeg-scratch-mount.service eeg-netfilter-hardening.service eeg-sandbox-secrets.service
+      Requires=docker.service eeg-scratch-mount.service eeg-netfilter-hardening.service eeg-sandbox-secrets.service
+
+      [Service]
+      Type=simple
+      EnvironmentFile=/run/eeg-sandbox/env
+      ExecStartPre=/usr/bin/docker-credential-gcr configure-docker --registries=${REGION}-docker.pkg.dev
+      ExecStartPre=/usr/bin/docker pull ${SANDBOX_IMAGE_URI}
+      ExecStartPre=-/usr/bin/docker rm -f eeg-sandbox
+      ExecStart=/usr/bin/docker run --rm --name eeg-sandbox \
+        --user 1000:1000 \
+        --memory=${SANDBOX_CONTAINER_MEMORY} \
+        --memory-swap=${SANDBOX_CONTAINER_MEMORY} \
+        --shm-size=2g \
+        --pids-limit=512 \
+        --cap-drop=ALL \
+        --security-opt=no-new-privileges \
+        --sysctl net.ipv6.conf.all.disable_ipv6=1 \
+        -p ${VM_BIND_IP}:8888:8888 \
+        -e KG_AUTH_TOKEN=${KG_AUTH_TOKEN} \
+        -e MPLBACKEND=Agg \
+        -e MNE_DATA=/opt/mne_data \
+        -v /scratch/data:/mnt/data:ro \
+        -v /scratch/output:/output:rw \
+        ${SANDBOX_IMAGE_URI}
+      ExecStop=/usr/bin/docker stop -t 10 eeg-sandbox
+      Restart=always
+      RestartSec=5
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/eeg-vm-daemon.service
+    permissions: "0644"
+    owner: root:root
+    content: |
+      [Unit]
+      Description=EEG-ADK Containerized VM Control Daemon (:8890)
+      After=docker.service network-online.target eeg-scratch-mount.service eeg-sandbox-secrets.service eeg-sandbox-container.service
+      Requires=docker.service eeg-scratch-mount.service eeg-sandbox-secrets.service
+
+      [Service]
+      Type=simple
+      EnvironmentFile=/run/eeg-sandbox/env
+      ExecStartPre=/usr/bin/docker-credential-gcr configure-docker --registries=${REGION}-docker.pkg.dev
+      ExecStartPre=/usr/bin/docker pull ${DAEMON_IMAGE_URI}
+      ExecStartPre=-/usr/bin/docker rm -f eeg-vm-daemon
+      ExecStart=/usr/bin/docker run --rm --name eeg-vm-daemon \
+        -p ${VM_BIND_IP}:8890:8890 \
+        -p 127.0.0.1:8890:8890 \
+        -e SANDBOX_DAEMON_TOKEN=${SANDBOX_DAEMON_TOKEN} \
+        -e KG_AUTH_TOKEN=${KG_AUTH_TOKEN} \
+        -e JUPYTER_GATEWAY_URL=${JUPYTER_GATEWAY_URL} \
+        -e SCRATCH_ROOT=/scratch \
+        -e SANDBOX_IDLE_TIMEOUT_MINUTES=${SANDBOX_IDLE_TIMEOUT_MINUTES} \
+        -e ENABLE_AUTO_POWEROFF=false \
+        -v /scratch:/scratch:rw \
+        ${DAEMON_IMAGE_URI}
+      ExecStop=/usr/bin/docker stop -t 10 eeg-vm-daemon
+      Restart=always
+      RestartSec=3
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/eeg-poweroff-watcher.service
+    permissions: "0644"
+    owner: root:root
+    content: |
+      [Unit]
+      Description=Check VM Control Daemon watchdog and poweroff VM when idle
+      After=eeg-sandbox-secrets.service eeg-vm-daemon.service
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/eeg_poweroff_check.sh
+
+  - path: /etc/systemd/system/eeg-poweroff-watcher.timer
+    permissions: "0644"
+    owner: root:root
+    content: |
+      [Unit]
+      Description=Periodic idle watchdog check for EEG-ADK Sandbox VM
+
+      [Timer]
+      OnBootSec=120s
+      OnUnitActiveSec=60s
+
+      [Install]
+      WantedBy=timers.target
+
+runcmd:
+  - systemctl daemon-reload
+  - systemctl enable --now eeg-scratch-mount.service
+  - systemctl enable --now eeg-netfilter-hardening.service
+  - systemctl enable --now eeg-sandbox-secrets.service
+  - systemctl enable --now eeg-sandbox-container.service
+  - systemctl enable --now eeg-vm-daemon.service
+  - systemctl enable --now eeg-poweroff-watcher.timer

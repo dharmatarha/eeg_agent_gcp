@@ -4,6 +4,8 @@ metadata:
   name: "${SERVICE_NAME}"
   annotations:
     run.googleapis.com/launch-stage: BETA
+    run.googleapis.com/ingress: all
+    run.googleapis.com/iap-enabled: "${IAP_ENABLED}"
 spec:
   template:
     metadata:
@@ -25,8 +27,8 @@ spec:
             driver: gcsfuse.run.googleapis.com
             readOnly: true
             volumeAttributes:
-              bucketName: "${BUCKET_NAME}"
-              mountOptions: "only-dir=datasets,metadata-cache:ttl-secs=0"
+              bucketName: "${DATA_BUCKET_NAME}"
+              mountOptions: "implicit-dirs,only-dir=datasets,metadata-cache:ttl-secs=10,stat-cache-max-size-mb=32"
       containers:
         # 1. Ingress Reverse Proxy (:8080) -> /api/* to :8000 (REST+WS), /* to :3000
         - name: ingress
@@ -111,21 +113,27 @@ spec:
             - name: SANDBOX_VM_PRIVATE_IP
               value: "${VM_PRIVATE_IP}"
             - name: GCS_DATA_BUCKET
-              value: "${BUCKET_NAME}"
+              value: "${DATA_BUCKET_NAME}"
             - name: GCS_OUTPUT_BUCKET
-              value: "${BUCKET_NAME}"
+              value: "${OUTPUT_BUCKET_NAME}"
             - name: EEG_DATA_DIR
               value: "/workspace/data"
             - name: CHROMA_DATA_DIR
               value: "/tmp/chroma_data"
+            - name: CHROMA_GCS_ARCHIVE_URI
+              value: "gs://${DATA_BUCKET_NAME}/rag/chroma_data.tar.gz"
             - name: CHROMA_GCS_URI
-              value: "gs://${BUCKET_NAME}/rag/chroma_data"
+              value: "gs://${DATA_BUCKET_NAME}/rag/chroma_data"
             - name: SANDBOX_PROBE_ON_PLAN
               value: "false"
             - name: SANDBOX_MEMORY_LIMIT
               value: "24g"
             - name: BACKEND_MEMORY_LIMIT
               value: "2g"
+            - name: LOG_TO_FILE
+              value: "false"
+            - name: IAP_EXPECTED_AUDIENCE
+              value: "${IAP_EXPECTED_AUDIENCE}"
             - name: IAP_ADMIN_EMAILS
               value: "${DEV_USER_EMAIL}"
             # Default uses Google AI Studio via GOOGLE_API_KEY. To switch cleanly to Vertex AI ADC,

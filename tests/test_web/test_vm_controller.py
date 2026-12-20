@@ -73,6 +73,30 @@ def test_ensure_vm_running_when_already_running():
     assert ctrl.ensure_vm_running() == "10.10.2.4"
 
 
+def test_ensure_vm_running_prefers_discovered_ip_over_stale_config():
+    client = SimpleNamespace(
+        get=lambda **_kwargs: _fake_instance("RUNNING", "10.10.2.99"),
+        start=lambda **_kwargs: (_ for _ in ()).throw(AssertionError("start should not be called")),
+    )
+    cfg = VmControllerConfig(
+        project_id="p",
+        zone="z",
+        vm_name="vm1",
+        private_ip="10.10.2.2",
+        daemon_token="tok",
+    )
+    ctrl = SandboxVmController(cfg, instances_client=client)
+    assert ctrl.ensure_vm_running() == "10.10.2.99"
+
+    # Falls back to configured IP if GCE omits network_interfaces IP
+    client_no_ip = SimpleNamespace(
+        get=lambda **_kwargs: _fake_instance("RUNNING", ""),
+        start=lambda **_kwargs: None,
+    )
+    ctrl_fallback = SandboxVmController(cfg, instances_client=client_no_ip)
+    assert ctrl_fallback.ensure_vm_running() == "10.10.2.2"
+
+
 def test_ensure_vm_running_waits_for_stopping_then_starts_once():
     statuses = iter(["STOPPING", "STOPPING", "TERMINATED", "STAGING", "RUNNING"])
     start_calls = []

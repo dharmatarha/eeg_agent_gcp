@@ -171,7 +171,7 @@ class SandboxVmController:
             status, discovered_ip = self.get_instance_status()
 
             if status == "RUNNING":
-                vm_ip = self.config.private_ip or discovered_ip
+                vm_ip = discovered_ip or self.config.private_ip
                 if not vm_ip:
                     raise VmControllerError(
                         f"Sandbox VM '{self.config.vm_name}' is RUNNING but has no private IP."

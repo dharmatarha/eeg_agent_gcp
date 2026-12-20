@@ -140,6 +140,11 @@ class IdleWatchdog:
             lease_remaining = max(0.0, self._lease_expires_at - now)
             lease_active = lease_remaining > 0.0
             idle_seconds = 0.0 if (lease_active or self._last_busy_kernels > 0) else max(0.0, now - self._last_activity_at)
+            should_poweroff = bool(
+                not lease_active
+                and self._last_busy_kernels == 0
+                and idle_seconds >= self.idle_timeout_seconds
+            )
             return {
                 "idle_seconds": round(idle_seconds, 2),
                 "idle_timeout_seconds": self.idle_timeout_seconds,
@@ -149,4 +154,5 @@ class IdleWatchdog:
                 "busy_kernels": self._last_busy_kernels,
                 "auto_poweroff_enabled": self.enable_auto_poweroff,
                 "poweroff_triggered": self._poweroff_triggered,
+                "should_poweroff": should_poweroff,
             }

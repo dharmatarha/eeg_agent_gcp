@@ -120,18 +120,23 @@ def test_generate_upload_urls_single_bids_resumable_and_keyless_signing():
     assert result["prefix"] == "datasets"
     assert len(result["uploads"]) == 2
 
+    expected_range = f"0,{MAX_UPLOAD_FILE_BYTES}"
     first, second = result["uploads"]
     assert first["relative_path"] == "study01/sub-01/eeg/sub-01_eeg.vhdr"
     assert first["object_name"] == "datasets/study01/sub-01/eeg/sub-01_eeg.vhdr"
     assert first["method"] == "PUT"
     assert first["resumable"] is False
-    assert first["required_headers"] == {"Content-Type": "text/plain"}
+    assert first["required_headers"] == {
+        "Content-Type": "text/plain",
+        "x-goog-content-length-range": expected_range,
+    }
 
     assert second["relative_path"] == "study01/sub-01/eeg/sub-01_eeg.eeg"
     assert second["method"] == "POST"
     assert second["resumable"] is True
     assert second["required_headers"] == {
         "Content-Type": "application/octet-stream",
+        "x-goog-content-length-range": expected_range,
         "x-goog-resumable": "start",
     }
 
@@ -139,7 +144,12 @@ def test_generate_upload_urls_single_bids_resumable_and_keyless_signing():
     assert sign_calls[0]["service_account_email"] == "eeg-control-plane-sa@proj.iam.gserviceaccount.com"
     assert sign_calls[0]["access_token"] == "ya29.fake-token"
     assert sign_calls[0]["method"] == "PUT"
+    assert sign_calls[0]["headers"] == {"x-goog-content-length-range": expected_range}
     assert sign_calls[1]["method"] == "RESUMABLE"
+    assert sign_calls[1]["headers"] == {
+        "x-goog-content-length-range": expected_range,
+        "x-goog-resumable": "start",
+    }
 
     # Duplicate path rejection
     with pytest.raises(ValueError, match="Duplicate relative upload path"):

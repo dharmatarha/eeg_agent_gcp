@@ -245,19 +245,23 @@ def test_idle_watchdog_respects_lease_and_busy_kernels_before_poweroff():
     assert poweroffs == []
 
     # Lease expires at t=60, but kernel is BUSY at t=100 -> must reset idle timer
+    assert wd.status()["should_poweroff"] is False
     busy_count[0] = 1
     now[0] = 200.0
     assert wd.evaluate_once() is False
+    assert wd.status()["should_poweroff"] is False
     assert poweroffs == []
 
     # Kernel goes idle at t=210 -> idle timer starts from 200 (last busy tick) -> not yet 120s
     busy_count[0] = 0
     now[0] = 260.0
     assert wd.evaluate_once() is False
+    assert wd.status()["should_poweroff"] is False
     assert poweroffs == []
 
     # At t=330 (130s idle with no lease and 0 busy kernels), poweroff fires once
     now[0] = 330.0
+    assert wd.status()["should_poweroff"] is True
     assert wd.evaluate_once() is True
     assert poweroffs == [330.0]
 

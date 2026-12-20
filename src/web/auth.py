@@ -1,8 +1,25 @@
-"""Cloud IAP identity extraction and admin authorization helpers."""
+"""Cloud IAP identity extraction, JWT verification, and admin authorization helpers."""
 
 import hmac
+import logging
 import os
-from typing import Optional
+from typing import Any, Callable, Optional
+
+logger = logging.getLogger("eeg_agent.web.auth")
+
+IAP_CERTS_URL = "https://www.gstatic.com/iap/verify/public_key-jwk"
+IAP_ISSUER = "https://cloud.google.com/iap"
+
+_GOOGLE_AUTH_REQUEST: Any = None
+
+
+def _get_google_auth_request() -> Any:
+    global _GOOGLE_AUTH_REQUEST
+    if _GOOGLE_AUTH_REQUEST is None:
+        from google.auth.transport import requests as google_auth_requests
+
+        _GOOGLE_AUTH_REQUEST = google_auth_requests.Request()
+    return _GOOGLE_AUTH_REQUEST
 
 
 def extract_iap_user_email(header_value: Optional[str]) -> Optional[str]:
@@ -38,6 +55,85 @@ def extract_iap_user_email(header_value: Optional[str]) -> Optional[str]:
     ):
         return None
     return email
+
+
+def get_iap_expected_audience() -> str:
+    """Return configured expected audience for Cloud IAP JWT assertions."""
+    return os.environ.get("IAP_EXPECTED_AUDIENCE", "").strip()
+
+
+def is_iap_jwt_required() -> bool:
+    """Return True when signed `X-Goog-IAP-JWT-Assertion` verification is mandatory."""
+    if get_iap_expected_audience():
+        return True
+    raw_flag = os.environ.get("REQUIRE_IAP_JWT", "").strip().lower()
+    return raw_flag in {"1", "true", "yes", "on"}
+
+
+def verify_iap_jwt_email(
+    jwt_assertion: Optional[str],
+    expected_audience: Optional[str] = None,
+    verify_fn: Optional[Callable[..., dict[str, Any]]] = None,
+) -> Optional[str]:
+    """
+    Cryptographically verify Cloud IAP's `X-Goog-IAP-JWT-Assertion` token and
+    return the normalized lowercase email claim, or None on failure.
+    """
+    if not isinstance(jwt_assertion, str) or not jwt_assertion.strip():
+        return None
+    audience = (
+        expected_audience if expected_audience is not None else get_iap_expected_audience()
+    ).strip()
+    if not audience:
+        return None
+
+    try:
+        if verify_fn is not None:
+            claims = verify_fn(
+                jwt_assertion.strip(),
+                None,
+                audience=audience,
+                certs_url=IAP_CERTS_URL,
+            )
+        else:
+            from google.oauth2 import id_token
+
+            claims = id_token.verify_token(
+                jwt_assertion.strip(),
+                _get_google_auth_request(),
+                audience=audience,
+                certs_url=IAP_CERTS_URL,
+            )
+    except Exception as exc:
+        logger.warning("Rejected invalid IAP JWT assertion: %s", exc)
+        return None
+
+    if not isinstance(claims, dict):
+        return None
+    if claims.get("iss") != IAP_ISSUER:
+        logger.warning("Rejected IAP JWT assertion with unexpected issuer: %r", claims.get("iss"))
+        return None
+    return extract_iap_user_email(claims.get("email"))
+
+
+def resolve_authenticated_user(
+    email_header: Optional[str],
+    jwt_header: Optional[str],
+    verify_fn: Optional[Callable[..., dict[str, Any]]] = None,
+) -> Optional[str]:
+    """
+    Resolve the authenticated researcher email.
+
+    When `IAP_EXPECTED_AUDIENCE` (or `REQUIRE_IAP_JWT=true`) is configured,
+    strictly requires a cryptographically verified `X-Goog-IAP-JWT-Assertion`
+    and never falls back to the plaintext `X-Goog-Authenticated-User-Email`
+    header. Otherwise (local dev/tests), parses `email_header` directly.
+    """
+    if is_iap_jwt_required():
+        return verify_iap_jwt_email(jwt_header, verify_fn=verify_fn)
+    if isinstance(jwt_header, str) and jwt_header.strip() and get_iap_expected_audience():
+        return verify_iap_jwt_email(jwt_header, verify_fn=verify_fn)
+    return extract_iap_user_email(email_header)
 
 
 def get_iap_admin_emails() -> set[str]:

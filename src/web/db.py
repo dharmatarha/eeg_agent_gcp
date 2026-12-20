@@ -828,13 +828,117 @@ def sync_past_runs(db_path: str, output_dir: str) -> None:
         logger.info("Successfully synchronized %d past runs to the database index.", sync_count)
 
 
-def mark_interrupted_runs(db_path: str) -> int:
-    """Mark any non-terminal runs in runs_index as failed on startup."""
+def sync_past_runs_from_artifact_store(db_path: str, store: Any) -> int:
+    """
+    Synchronize past runs into `runs_index` from a `RunArtifactStore` (e.g. GCS).
+
+    Skips runs already present in `runs_index`, preserves unique case-insensitive
+    run names, and returns the count of newly indexed runs.
+    """
+    indexed_runs = set()
+    used_names = set()
+    try:
+        with _db_connection(db_path) as conn:
+            cursor = conn.execute("SELECT run_id, name FROM runs_index")
+            for row in cursor.fetchall():
+                indexed_runs.add(row[0])
+                clean = _normalize_name(row[1])
+                if clean:
+                    used_names.add(clean.lower())
+    except Exception as e:
+        if not _is_db_error(e):
+            raise
+        logger.error("Failed to read existing runs_index during artifact resync: %s", e)
+        return 0
+
+    try:
+        candidate_run_ids = store.list_run_ids()
+    except Exception as e:
+        logger.error("Failed to list run IDs from artifact store during resync: %s", e)
+        return 0
+
+    sync_count = 0
+    for entry in candidate_run_ids:
+        if entry in indexed_runs:
+            continue
+        try:
+            if not store.exists(entry, "run_memory.json"):
+                continue
+            mem = json.loads(store.read_text(entry, "run_memory.json"))
+            if not isinstance(mem, dict):
+                continue
+
+            run_id = mem.get("thread_id", entry)
+            if not isinstance(run_id, str) or not run_id.strip():
+                run_id = entry
+            if run_id in indexed_runs:
+                continue
+
+            timestamp = mem.get("timestamp", "")
+            directive = mem.get("user_directive", "")
+            is_approved = mem.get("is_approved", True)
+            data_path = mem.get("data_path", "")
+            name = _normalize_name(mem.get("name"))
+            summary = mem.get("summary")
+            created_by = _normalize_name(mem.get("created_by"))
+            reference_run_id = _normalize_name(mem.get("reference_run_id"))
+            raw_refs = mem.get("reference_run_ids")
+            reference_run_ids = raw_refs if isinstance(raw_refs, list) else None
+            is_template = bool(mem.get("is_template", False))
+
+            if name and name.lower() in used_names:
+                logger.warning(
+                    "Duplicate run name %r while resyncing %s; indexing without name.",
+                    name,
+                    run_id,
+                )
+                name = None
+            elif name:
+                used_names.add(name.lower())
+
+            insert_run(
+                db_path=db_path,
+                run_id=run_id,
+                timestamp=timestamp,
+                directive=directive,
+                status="completed",
+                is_approved=is_approved,
+                data_path=data_path,
+                name=name,
+                summary=summary,
+                created_by=created_by,
+                reference_run_id=reference_run_id,
+                reference_run_ids=reference_run_ids,
+                is_template=is_template,
+            )
+            indexed_runs.add(run_id)
+            sync_count += 1
+        except Exception as e:
+            logger.error("Failed to resync run %s from artifact store: %s", entry, e)
+
+    if sync_count > 0:
+        logger.info("Successfully resynced %d past run(s) from artifact store.", sync_count)
+    return sync_count
+
+
+def mark_interrupted_runs(db_path: str, preserve_hitl: bool = True) -> int:
+    """
+    Mark non-terminal runs in `runs_index` as failed on startup.
+
+    By default (`preserve_hitl=True`), runs paused at `awaiting_hitl` are
+    preserved so they can be rehydrated from the LangGraph checkpointer after
+    Cloud Run scale-to-zero or container restarts.
+    """
+    excluded = (
+        "('completed', 'failed', 'awaiting_hitl')"
+        if preserve_hitl
+        else "('completed', 'failed')"
+    )
     try:
         with _db_connection(db_path) as conn:
             cursor = conn.execute(
                 "UPDATE runs_index SET status = 'failed', failure_reason = COALESCE(failure_reason, 'interrupted') "
-                "WHERE status NOT IN ('completed', 'failed')"
+                f"WHERE status NOT IN {excluded}"
             )
             count = cursor.rowcount if cursor.rowcount is not None else 0
             if count > 0:

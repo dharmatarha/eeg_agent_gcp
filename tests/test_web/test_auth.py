@@ -1,9 +1,13 @@
 """Unit tests for Cloud IAP user attribution and admin authorization helpers."""
 
 from src.web.auth import (
+    IAP_CERTS_URL,
+    IAP_ISSUER,
     extract_iap_user_email,
     get_iap_admin_emails,
     is_admin_authorized,
+    resolve_authenticated_user,
+    verify_iap_jwt_email,
 )
 
 
@@ -52,3 +56,34 @@ def test_is_admin_authorized_matrix(monkeypatch):
     assert is_admin_authorized("intern@lab.org", "top-secret") == (True, "admin_key")
     assert is_admin_authorized("boss@lab.org", None) == (True, "iap_admin")
     assert is_admin_authorized("intern@lab.org", "wrong")[0] is False
+
+
+def test_verify_iap_jwt_and_resolve_authenticated_user(monkeypatch):
+    aud = "/projects/123456/locations/europe-west4/services/eeg-agent-dev"
+    monkeypatch.setenv("IAP_EXPECTED_AUDIENCE", aud)
+
+    seen_calls = []
+
+    def fake_verify(token, _request, audience, certs_url):
+        seen_calls.append((token, audience, certs_url))
+        if token == "valid-token":
+            return {"iss": IAP_ISSUER, "email": "Boss@Lab.Org"}
+        if token == "bad-issuer":
+            return {"iss": "https://evil.example", "email": "boss@lab.org"}
+        raise ValueError("signature invalid")
+
+    assert verify_iap_jwt_email("valid-token", verify_fn=fake_verify) == "boss@lab.org"
+    assert seen_calls[0] == ("valid-token", aud, IAP_CERTS_URL)
+    assert verify_iap_jwt_email("bad-issuer", verify_fn=fake_verify) is None
+    assert verify_iap_jwt_email("forged", verify_fn=fake_verify) is None
+    assert verify_iap_jwt_email(None, verify_fn=fake_verify) is None
+
+    # When IAP_EXPECTED_AUDIENCE is configured, plaintext email header alone is rejected
+    assert resolve_authenticated_user("accounts.google.com:boss@lab.org", None, verify_fn=fake_verify) is None
+    assert resolve_authenticated_user("accounts.google.com:boss@lab.org", "forged", verify_fn=fake_verify) is None
+    assert resolve_authenticated_user("accounts.google.com:other@lab.org", "valid-token", verify_fn=fake_verify) == "boss@lab.org"
+
+    # When IAP_EXPECTED_AUDIENCE is unset and REQUIRE_IAP_JWT is off, local fallback parses email header
+    monkeypatch.delenv("IAP_EXPECTED_AUDIENCE", raising=False)
+    monkeypatch.delenv("REQUIRE_IAP_JWT", raising=False)
+    assert resolve_authenticated_user("accounts.google.com:alice@lab.org", None, verify_fn=fake_verify) == "alice@lab.org"

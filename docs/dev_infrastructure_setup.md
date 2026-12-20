@@ -29,6 +29,7 @@ Export these variables once in your terminal session. Every command below uses t
 
 ```bash
 export PROJECT_ID="your-gcp-dev-project-id"
+export PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')"
 export REGION="europe-west4"                # Any region supporting Cloud Run Direct IAP + highmem VMs (e.g. us-central1)
 export ZONE="${REGION}-a"
 
@@ -38,7 +39,9 @@ export CLOUDRUN_SUBNET_CIDR="10.10.1.0/24"
 export VM_SUBNET="eeg-sandbox-vm-subnet"
 export VM_SUBNET_CIDR="10.10.2.0/28"
 
-export BUCKET_NAME="${PROJECT_ID}-eeg-dev"
+export DATA_BUCKET_NAME="${PROJECT_ID}-eeg-data-dev"
+export OUTPUT_BUCKET_NAME="${PROJECT_ID}-eeg-output-dev"
+export BUCKET_NAME="${DATA_BUCKET_NAME}"    # Backward-compatible alias for single-bucket examples
 export AR_REPO="eeg-agent"
 export SQL_INSTANCE="eeg-agent-dev-pg"
 export VM_NAME="eeg-sandbox-dev"
@@ -199,30 +202,45 @@ gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
 
 ---
 
-## Step 4: Cloud Storage Bucket, CORS & Lifecycle Rules
+## Step 4: Cloud Storage Buckets (Dual-Bucket Isolation), CORS & Lifecycle Rules
 
-Create the regional bucket holding datasets, run outputs, and optional RAG snapshots:
+Create separate regional buckets for **raw datasets + RAG** (`DATA_BUCKET_NAME`) and **run outputs** (`OUTPUT_BUCKET_NAME`) so the Sandbox VM identity holds **strictly read-only** access (`roles/storage.objectViewer`) to raw recordings and the RAG archive, with **Soft Delete** protecting against accidental deletion:
 
 ```bash
-gcloud storage buckets create "gs://${BUCKET_NAME}" \
+gcloud storage buckets create "gs://${DATA_BUCKET_NAME}" \
   --location="${REGION}" \
   --uniform-bucket-level-access \
-  --public-access-prevention
+  --public-access-prevention \
+  --soft-delete-duration=14d
+
+gcloud storage buckets create "gs://${OUTPUT_BUCKET_NAME}" \
+  --location="${REGION}" \
+  --uniform-bucket-level-access \
+  --public-access-prevention \
+  --soft-delete-duration=7d
 ```
 
-Grant object access strictly on this bucket (avoid project-wide bucket permissions):
+Grant least-privilege bucket IAM bindings (avoid project-wide bucket permissions):
 
 ```bash
-gcloud storage buckets add-iam-policy-binding "gs://${BUCKET_NAME}" \
+# Control Plane reads/writes both buckets
+gcloud storage buckets add-iam-policy-binding "gs://${DATA_BUCKET_NAME}" \
+  --member="serviceAccount:${CONTROL_PLANE_EMAIL}" \
+  --role="roles/storage.objectUser"
+gcloud storage buckets add-iam-policy-binding "gs://${OUTPUT_BUCKET_NAME}" \
   --member="serviceAccount:${CONTROL_PLANE_EMAIL}" \
   --role="roles/storage.objectUser"
 
-gcloud storage buckets add-iam-policy-binding "gs://${BUCKET_NAME}" \
+# Sandbox VM is STRICTLY READ-ONLY on raw datasets & RAG archive, write-capable on outputs
+gcloud storage buckets add-iam-policy-binding "gs://${DATA_BUCKET_NAME}" \
+  --member="serviceAccount:${SANDBOX_VM_EMAIL}" \
+  --role="roles/storage.objectViewer"
+gcloud storage buckets add-iam-policy-binding "gs://${OUTPUT_BUCKET_NAME}" \
   --member="serviceAccount:${SANDBOX_VM_EMAIL}" \
   --role="roles/storage.objectUser"
 ```
 
-Configure **CORS** (for direct browser V4 Signed URL / Resumable uploads) and a **lifecycle rule** (to clean up abandoned multipart/resumable uploads):
+Configure **CORS** (for direct browser V4 Signed URL / Resumable uploads including `x-goog-content-length-range`) and a **lifecycle rule** (to clean up abandoned multipart/resumable uploads):
 
 ```bash
 cat <<'EOF' > /tmp/eeg-gcs-cors.json
@@ -240,7 +258,8 @@ cat <<'EOF' > /tmp/eeg-gcs-cors.json
       "ETag",
       "Location",
       "Range",
-      "x-goog-resumable"
+      "x-goog-resumable",
+      "x-goog-content-length-range"
     ],
     "maxAgeSeconds": 3600
   }
@@ -258,7 +277,7 @@ cat <<'EOF' > /tmp/eeg-gcs-lifecycle.json
 }
 EOF
 
-gcloud storage buckets update "gs://${BUCKET_NAME}" \
+gcloud storage buckets update "gs://${DATA_BUCKET_NAME}" \
   --cors-file=/tmp/eeg-gcs-cors.json \
   --lifecycle-file=/tmp/eeg-gcs-lifecycle.json
 ```
@@ -266,9 +285,9 @@ gcloud storage buckets update "gs://${BUCKET_NAME}" \
 > **Production CORS Tightening:** Once your Cloud Run URL is known (`https://eeg-agent-dev-<hash>-<region>.a.run.app`), replace the wildcard `"https://*.run.app"` origin with your exact Cloud Run URL and remove `"http://localhost:3000"` in staging/production buckets.
 
 Expected GCS folder prefixes:
-* `gs://${BUCKET_NAME}/datasets/` — Uploaded EEG files & BIDS datasets (read-only mount to Cloud Run `/workspace/data` via GCS FUSE; staged into `/scratch/data` on the VM).
-* `gs://${BUCKET_NAME}/output/{run_id}/` — `final_report.md`, `analysis_pipeline.py`, `run_memory.json`, `plot_*.png`, and staged intermediates.
-* `gs://${BUCKET_NAME}/rag/chroma_data/` — Optional decoupled snapshot of the ~419 MB ChromaDB + docstore corpus.
+* `gs://${DATA_BUCKET_NAME}/datasets/` — Uploaded EEG files & BIDS datasets (read-only mount to Cloud Run `/workspace/data` via GCS FUSE with `implicit-dirs`; staged into `/scratch/data` on the VM).
+* `gs://${DATA_BUCKET_NAME}/rag/chroma_data.tar.gz` — Single-archive RAG snapshot produced via `python3 scripts/package_rag_archive.py --gcs-uri gs://${DATA_BUCKET_NAME}/rag/chroma_data.tar.gz` for ~2s Cloud Run cold starts (with `rag/chroma_data/` prefix supported as fallback).
+* `gs://${OUTPUT_BUCKET_NAME}/output/{run_id}/` — `final_report.md`, `analysis_pipeline.py`, `run_memory.json`, `plot_*.png`, and staged intermediates.
 
 ---
 
@@ -325,7 +344,9 @@ gcloud sql instances create "${SQL_INSTANCE}" \
   --tier=db-f1-micro \
   --region="${REGION}" \
   --storage-type=SSD \
-  --storage-size=10GB
+  --storage-size=10GB \
+  --backup-start-time=03:00 \
+  --availability-type=ZONAL
 
 gcloud sql databases create eeg_agent --instance="${SQL_INSTANCE}"
 
@@ -357,28 +378,47 @@ gcloud secrets add-iam-policy-binding eeg-database-url \
 
 > **GCP Disk Compatibility Note:** Neither `n4-highmem-8` nor `e2-highmem-8` supports Local SSD. Always use `hyperdisk-balanced` (with `n4`) or `pd-ssd` / `pd-balanced` (with `e2`).
 
-### 7.2 Provision the Private VM
+### 7.2 Provision the Private VM (`cos-stable` + Containerized `vm_daemon` — Recommended)
+
+Because the VM has **no public IP** and **no Cloud NAT**, booting **Container-Optimized OS (`cos-stable`)** with the declarative `vm_daemon/deploy/cloud-init.cos.yaml` template eliminates external APT/PyPI dependencies completely, pulls both `sandbox` and `vm-daemon` from regional Artifact Registry over Private Google Access, enforces IPv4/IPv6 `DOCKER-USER` metadata blocks + Docker `--memory` cgroup limits, and re-fetches Secret Manager tokens into volatile `/run/eeg-sandbox/env` on **every** boot:
 
 ```bash
 export DEV_MACHINE_TYPE="e2-highmem-4"   # Switch to n4-highmem-8 / e2-highmem-8 for production
 export DEV_DISK_TYPE="pd-ssd"            # Use hyperdisk-balanced with n4-highmem-8
+export IMAGE_TAG="$(git rev-parse --short=12 HEAD)"
+export SANDBOX_CONTAINER_MEMORY="26g"    # Reserve ~6 GB for OS/Docker/daemon; use 54g on 64 GB prod VM
+export SANDBOX_IDLE_TIMEOUT_MINUTES="25"
+
+# 1. Build all 5 images (ingress, frontend, backend, sandbox, vm-daemon)
+gcloud builds submit --config=deploy/cloudbuild.yaml \
+  --substitutions="_REGION=${REGION},_AR_REPO=${AR_REPO},_IMAGE_TAG=${IMAGE_TAG}" .
+
+# 2. Render cloud-init.cos.yaml
+envsubst '${REGION} ${PROJECT_ID} ${AR_REPO} ${IMAGE_TAG} ${SANDBOX_CONTAINER_MEMORY} ${SANDBOX_IDLE_TIMEOUT_MINUTES}' \
+  < vm_daemon/deploy/cloud-init.cos.yaml > /tmp/cloud-init.rendered.yaml
+
+# 3. Reserve static internal IP and create the hardened private cos-stable VM
+gcloud compute addresses create "${VM_NAME}-ip" \
+  --region="${REGION}" --subnet="${VM_SUBNET}"
+export VM_PRIVATE_IP="$(gcloud compute addresses describe "${VM_NAME}-ip" --region="${REGION}" --format='value(address)')"
 
 gcloud compute instances create "${VM_NAME}" \
   --zone="${ZONE}" \
   --machine-type="${DEV_MACHINE_TYPE}" \
   --subnet="${VM_SUBNET}" \
+  --private-network-ip="${VM_PRIVATE_IP}" \
   --no-address \
   --tags="eeg-sandbox-vm" \
   --service-account="${SANDBOX_VM_EMAIL}" \
   --scopes="https://www.googleapis.com/auth/cloud-platform" \
   --metadata=block-project-ssh-keys=TRUE \
-  --image-family=debian-12 \
-  --image-project=debian-cloud \
+  --metadata-from-file=user-data=/tmp/cloud-init.rendered.yaml \
+  --image-family=cos-stable \
+  --image-project=cos-cloud \
   --boot-disk-size=30GB \
   --boot-disk-type="${DEV_DISK_TYPE}" \
   --create-disk="name=${VM_NAME}-scratch,size=100GB,type=${DEV_DISK_TYPE},device-name=scratch,auto-delete=yes"
 
-export VM_PRIVATE_IP="$(gcloud compute instances describe "${VM_NAME}" --zone="${ZONE}" --format='value(networkInterfaces[0].networkIP)')"
 echo "Sandbox Private IP: ${VM_PRIVATE_IP}"
 ```
 
@@ -632,9 +672,12 @@ spec:
               memory: "3Gi"
 ```
 
-Deploy (or validate locally with `--dry-run` before pushing):
+Deploy (using immutable Git-SHA tags by default; `PROJECT_NUMBER` populates `IAP_EXPECTED_AUDIENCE` for cryptographic `X-Goog-IAP-JWT-Assertion` verification, and `run.googleapis.com/iap-enabled` keeps Direct IAP pinned across re-deploys):
 
 ```bash
+export PROJECT_NUMBER="${PROJECT_NUMBER:-$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')}"
+export IMAGE_TAG="${IMAGE_TAG:-$(git rev-parse --short=12 HEAD)}"
+
 # Dry-run render & placeholder check
 ./deploy/render_and_deploy.sh --dry-run --output /tmp/service.rendered.yaml
 

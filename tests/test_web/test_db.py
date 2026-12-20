@@ -196,22 +196,100 @@ def test_mark_interrupted_runs(temp_db_path):
         )
 
     updated = mark_interrupted_runs(temp_db_path)
-    assert updated == 5
+    assert updated == 4
 
     by_id = {r["run_id"]: r["status"] for r in list_runs(temp_db_path)}
     reasons_by_id = {r["run_id"]: r.get("failure_reason") for r in list_runs(temp_db_path)}
     assert by_id["run_ingest"] == "failed"
     assert by_id["run_planner"] == "failed"
-    assert by_id["run_hitl"] == "failed"
+    assert by_id["run_hitl"] == "awaiting_hitl"
     assert by_id["run_exec"] == "failed"
     assert by_id["run_critic"] == "failed"
     assert by_id["run_done"] == "completed"
     assert by_id["run_err"] == "failed"
     assert reasons_by_id["run_exec"] == "interrupted"
+    assert reasons_by_id["run_hitl"] is None
     assert reasons_by_id["run_done"] is None
+
+    # Explicit preserve_hitl=False also fails paused HITL runs
+    updated_strict = mark_interrupted_runs(temp_db_path, preserve_hitl=False)
+    assert updated_strict == 1
+    assert get_run_by_id(temp_db_path, "run_hitl")["status"] == "failed"
 
     update_run_status(temp_db_path, "run_err", "failed", failure_reason="cancelled")
     assert get_run_by_id(temp_db_path, "run_err")["failure_reason"] == "cancelled"
+
+
+def test_sync_past_runs_from_artifact_store(temp_db_path):
+    from types import SimpleNamespace
+    from src.web.db import sync_past_runs_from_artifact_store
+    from src.web.storage import GcsArtifactStore
+
+    init_db(temp_db_path)
+    objects = {
+        "output/run_gcs_1/run_memory.json": json.dumps(
+            {
+                "thread_id": "run_gcs_1",
+                "name": "gcs-alpha",
+                "created_by": "alice@lab.org",
+                "timestamp": "2026-12-01T10:00:00",
+                "user_directive": "Alpha PSD",
+                "data_path": "/mnt/data/a.fif",
+                "is_approved": True,
+                "is_template": True,
+                "reference_run_id": "run_parent",
+            }
+        ).encode("utf-8"),
+        "output/run_gcs_1/final_report.md": b"# report",
+        "output/run_gcs_2/run_memory.json": json.dumps(
+            {
+                "thread_id": "run_gcs_2",
+                "name": "gcs-alpha",  # duplicate name should be dropped cleanly
+                "timestamp": "2026-12-02T10:00:00",
+                "user_directive": "Beta ERP",
+                "data_path": "/mnt/data/b.fif",
+                "is_approved": False,
+            }
+        ).encode("utf-8"),
+    }
+
+    class _FakeBlob:
+        def __init__(self, name: str):
+            self.name = name
+
+        def exists(self) -> bool:
+            return self.name in objects
+
+        def download_as_bytes(self) -> bytes:
+            if self.name not in objects:
+                raise FileNotFoundError(self.name)
+            return objects[self.name]
+
+    class _FakeBucket:
+        def blob(self, name: str):
+            return _FakeBlob(name)
+
+        def list_blobs(self, prefix: str = ""):
+            return [_FakeBlob(k) for k in sorted(objects) if k.startswith(prefix)]
+
+    store = GcsArtifactStore(
+        bucket_name="out-bucket",
+        prefix="output",
+        client=SimpleNamespace(bucket=lambda _n: _FakeBucket()),
+    )
+    synced = sync_past_runs_from_artifact_store(temp_db_path, store)
+    assert synced == 2
+
+    # Second run skips already-indexed runs
+    assert sync_past_runs_from_artifact_store(temp_db_path, store) == 0
+
+    r1 = get_run_by_id(temp_db_path, "run_gcs_1")
+    r2 = get_run_by_id(temp_db_path, "run_gcs_2")
+    assert r1["name"] == "gcs-alpha"
+    assert r1["created_by"] == "alice@lab.org"
+    assert r1["is_template"] is True
+    assert r1["reference_run_id"] == "run_parent"
+    assert r2["name"] is None
 
 
 def test_init_db_migrates_legacy_schema(temp_db_path):

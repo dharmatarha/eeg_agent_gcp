@@ -51,8 +51,20 @@ steps:
       - "docker/Dockerfile.sandbox"
       - "docker"
 
+  - name: "gcr.io/cloud-builders/docker"
+    id: "build-vm-daemon"
+    waitFor: ["-"]
+    args:
+      - "build"
+      - "-t"
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/vm-daemon:${_IMAGE_TAG}"
+      - "-f"
+      - "docker/Dockerfile.vm_daemon"
+      - "."
+
 images:
   - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/ingress:${_IMAGE_TAG}"
   - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/frontend:${_IMAGE_TAG}"
   - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/backend:${_IMAGE_TAG}"
   - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/sandbox:${_IMAGE_TAG}"
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/vm-daemon:${_IMAGE_TAG}"

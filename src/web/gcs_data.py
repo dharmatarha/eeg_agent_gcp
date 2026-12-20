@@ -276,20 +276,32 @@ def generate_upload_urls(
     bucket = client.bucket(bucket_name)
 
     uploads: list[dict[str, Any]] = []
+    length_range = f"0,{MAX_UPLOAD_FILE_BYTES}"
     for dest_rel_path, object_name, use_resumable, content_type in validated_specs:
         blob = bucket.blob(object_name)
+        signed_headers = {"x-goog-content-length-range": length_range}
+        if use_resumable:
+            signed_headers["x-goog-resumable"] = "start"
         signed_url = blob.generate_signed_url(
             version="v4",
             expiration=timedelta(seconds=expiration_seconds),
             method="RESUMABLE" if use_resumable else "PUT",
             content_type=content_type,
+            headers=signed_headers,
             **signing_kwargs,
         )
 
         required_headers = (
-            {"Content-Type": content_type, "x-goog-resumable": "start"}
+            {
+                "Content-Type": content_type,
+                "x-goog-content-length-range": length_range,
+                "x-goog-resumable": "start",
+            }
             if use_resumable
-            else {"Content-Type": content_type}
+            else {
+                "Content-Type": content_type,
+                "x-goog-content-length-range": length_range,
+            }
         )
         uploads.append(
             {

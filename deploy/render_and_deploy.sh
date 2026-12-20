@@ -42,7 +42,17 @@ while [[ $# -gt 0 ]]; do
 done
 
 export SERVICE_NAME="${SERVICE_NAME:-eeg-agent-dev}"
-export IMAGE_TAG="${IMAGE_TAG:-latest}"
+DEFAULT_GIT_SHA="$(git -C "${SCRIPT_DIR}/.." rev-parse --short=12 HEAD 2>/dev/null || echo 'dev')"
+export IMAGE_TAG="${IMAGE_TAG:-${DEFAULT_GIT_SHA}}"
+export DATA_BUCKET_NAME="${DATA_BUCKET_NAME:-${BUCKET_NAME:-}}"
+export OUTPUT_BUCKET_NAME="${OUTPUT_BUCKET_NAME:-${BUCKET_NAME:-}}"
+export IAP_ENABLED="${IAP_ENABLED:-true}"
+export PROJECT_NUMBER="${PROJECT_NUMBER:-}"
+if [[ -z "${IAP_EXPECTED_AUDIENCE:-}" && -n "${PROJECT_NUMBER}" && -n "${REGION:-}" ]]; then
+  export IAP_EXPECTED_AUDIENCE="/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE_NAME}"
+else
+  export IAP_EXPECTED_AUDIENCE="${IAP_EXPECTED_AUDIENCE:-}"
+fi
 
 REQUIRED_VARS=(
   PROJECT_ID
@@ -52,7 +62,8 @@ REQUIRED_VARS=(
   VPC_NAME
   CLOUDRUN_SUBNET
   CONTROL_PLANE_EMAIL
-  BUCKET_NAME
+  DATA_BUCKET_NAME
+  OUTPUT_BUCKET_NAME
   AR_REPO
   VM_NAME
   VM_PRIVATE_IP
@@ -71,12 +82,16 @@ if [[ ${#MISSING_VARS[@]} -gt 0 ]]; then
   exit 1
 fi
 
+if [[ "$DRY_RUN" != "true" && "$IAP_ENABLED" == "true" && -z "$IAP_EXPECTED_AUDIENCE" ]]; then
+  echo "WARNING: IAP_ENABLED=true but IAP_EXPECTED_AUDIENCE is empty; set PROJECT_NUMBER or IAP_EXPECTED_AUDIENCE to enforce cryptographic IAP JWT verification." >&2
+fi
+
 if ! command -v envsubst >/dev/null 2>&1; then
   echo "envsubst is required (install gettext-base)." >&2
   exit 1
 fi
 
-SUBST_LIST='${SERVICE_NAME} ${IMAGE_TAG} ${PROJECT_ID} ${REGION} ${ZONE} ${SQL_CONN_NAME} ${VPC_NAME} ${CLOUDRUN_SUBNET} ${CONTROL_PLANE_EMAIL} ${BUCKET_NAME} ${AR_REPO} ${VM_NAME} ${VM_PRIVATE_IP} ${DEV_USER_EMAIL}'
+SUBST_LIST='${SERVICE_NAME} ${IMAGE_TAG} ${PROJECT_ID} ${REGION} ${ZONE} ${SQL_CONN_NAME} ${VPC_NAME} ${CLOUDRUN_SUBNET} ${CONTROL_PLANE_EMAIL} ${DATA_BUCKET_NAME} ${OUTPUT_BUCKET_NAME} ${IAP_ENABLED} ${IAP_EXPECTED_AUDIENCE} ${AR_REPO} ${VM_NAME} ${VM_PRIVATE_IP} ${DEV_USER_EMAIL}'
 
 TMP_RENDERED="$(mktemp)"
 cleanup() {

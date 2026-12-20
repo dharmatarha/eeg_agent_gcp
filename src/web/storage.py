@@ -190,6 +190,10 @@ class RunArtifactStore(ABC):
         """Return sorted relative filenames stored for `run_id`."""
 
     @abstractmethod
+    def list_run_ids(self) -> list[str]:
+        """Return sorted valid run IDs present in this artifact store."""
+
+    @abstractmethod
     def delete_run_artifacts(self, run_id: str) -> int:
         """Delete all stored artifacts for `run_id`, returning count/status."""
 
@@ -298,6 +302,20 @@ class LocalArtifactStore(RunArtifactStore):
                 found.append(rel)
         return sorted(found)
 
+    def list_run_ids(self) -> list[str]:
+        if not os.path.isdir(self.base_dir):
+            return []
+        run_ids: list[str] = []
+        for entry in sorted(os.listdir(self.base_dir)):
+            full = os.path.join(self.base_dir, entry)
+            if not os.path.isdir(full) or os.path.islink(full):
+                continue
+            try:
+                run_ids.append(_validate_run_id(entry))
+            except ValueError:
+                continue
+        return sorted(set(run_ids))
+
     def delete_run_artifacts(self, run_id: str) -> int:
         run_dir = self._resolve_run_dir(run_id)
         if not os.path.isdir(run_dir):
@@ -395,6 +413,25 @@ class GcsArtifactStore(RunArtifactStore):
             if name.startswith(run_prefix) and len(name) > len(run_prefix):
                 files.append(name[len(run_prefix) :])
         return sorted(files)
+
+    def list_run_ids(self) -> list[str]:
+        base_prefix = f"{self.prefix}/" if self.prefix else ""
+        blobs = self._get_bucket().list_blobs(prefix=base_prefix)
+        found: set[str] = set()
+        for blob in blobs:
+            name = getattr(blob, "name", "") or ""
+            if not name or (base_prefix and not name.startswith(base_prefix)):
+                continue
+            rel = name[len(base_prefix) :] if base_prefix else name
+            rel = rel.lstrip("/")
+            if not rel or "/" not in rel:
+                continue
+            candidate = rel.split("/", 1)[0]
+            try:
+                found.add(_validate_run_id(candidate))
+            except ValueError:
+                continue
+        return sorted(found)
 
     def delete_run_artifacts(self, run_id: str) -> int:
         run_prefix = self._run_prefix(run_id)
